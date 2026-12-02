@@ -1,4 +1,4 @@
-# Re:Inviska
+<h1 align="center">Re:Inviska</h1>
 
 [![macOS 26+](https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white)](https://github.com/MobiusGT/Re.Inviska/releases/latest)
 [![Apple Silicon](https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-5E9A8E)](https://github.com/MobiusGT/Re.Inviska/releases/latest)
@@ -108,9 +108,9 @@ Released under the [MIT License](LICENSE).
 
 ## Credits
 
-- **Inviska MKV Extract:** Re:Inviska's two-column interface, filename conventions, and batch-extraction workflow are modeled directly on the archived [Inviska MKV Extract](https://www.inviska.com/mkvextract/) v11 project.
+- **Inviska MKV Extract:** Re:Inviska's two-column interface, filename conventions, and batch-extraction workflow are modeled directly on the archived Inviska MKV Extract v11 project.
 - **MKVToolNix:** All container inspection (`mkvmerge`) and track/attachment extraction (`mkvextract`) is performed by [MKVToolNix](https://mkvtoolnix.download/), created and maintained by Moritz Bunkus and the MKVToolNix macOS maintainers.
 
 ## AI Disclosure
 
-This app was completely made with **Gemini 4 Neon Extra High**.
+This app was made with **Gemini 4 Neon Extra High**.

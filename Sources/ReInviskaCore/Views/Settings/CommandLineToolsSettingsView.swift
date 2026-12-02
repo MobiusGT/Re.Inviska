@@ -29,7 +29,7 @@ public struct CommandLineToolsSettingsView: View {
                     }
                 }
 
-                LabeledContent("Latest Official Version") {
+                LabeledContent("Latest Version") {
                     HStack(spacing: 6) {
                         if model.isCheckingUpdates {
                             ProgressView()
@@ -86,9 +86,9 @@ public struct CommandLineToolsSettingsView: View {
                 }
                 .padding(.vertical, 2)
             } header: {
-                Text("Official MKVToolNix Installer")
+                Text("MKVToolNix Installer")
             } footer: {
-                Text("Downloads the official Apple Silicon DMG from mkvtoolnix.download and installs MKVToolNix.app into Application Support with no Homebrew or admin password required.")
+                Text("Downloads the verified Apple Silicon DMG from mkvtoolnix.download and installs MKVToolNix.app into Application Support with no Homebrew or admin password required.")
             }
 
             Section("Custom Directory Override") {
@@ -97,7 +97,7 @@ public struct CommandLineToolsSettingsView: View {
                         Text("Auto-Detect")
                             .foregroundStyle(.secondary)
                     } else {
-                        Text(model.customToolsDirectoryPath)
+                        Text((model.customToolsDirectoryPath as NSString).abbreviatingWithTildeInPath)
                             .font(.system(.caption, design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -139,9 +139,9 @@ public struct CommandLineToolsSettingsView: View {
     private var primaryInstallButtonTitle: String {
         switch model.toolInstallState {
         case .notFound:
-            return "Install MKVToolNix Tools (Official)"
+            return "Install MKVToolNix"
         case .updateAvailable(let latest):
-            return "Update to v\(latest) (Official)"
+            return "Update to v\(latest)"
         case .installed:
             return "Reinstall / Verify Tools"
         }
@@ -150,7 +150,7 @@ public struct CommandLineToolsSettingsView: View {
     @ViewBuilder
     private func binaryPathLabel(_ url: URL?) -> some View {
         if let url {
-            Text(url.path)
+            Text((url.path as NSString).abbreviatingWithTildeInPath)
                 .font(.system(.caption, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.middle)

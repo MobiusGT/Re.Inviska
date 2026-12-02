@@ -26,7 +26,7 @@ public struct AboutView: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
 
-            Text("A native macOS 26 SwiftUI Matroska extractor inspired by Inviska MKV Extract v11, with modern codec support and 1-click official MKVToolNix tool management.")
+            Text("A native macOS 26 SwiftUI Matroska extractor inspired by Inviska MKV Extract v11, with modern codec support and the built-in MKVToolNix Installer.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

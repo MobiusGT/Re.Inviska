@@ -158,4 +158,24 @@ struct MKVMergeInspectorTests {
             _ = try MKVMergeInspector.decodeJSON(Data("not-json".utf8), fileURL: URL(fileURLWithPath: "/tmp/bad.mkv"))
         }
     }
+
+    @Test("Omits rawJSON retention when includeRawJSON is false")
+    func omitsRawJSONDuringBatchInspection() throws {
+        let json = """
+        {
+          "container": { "recognized": true, "supported": true, "type": "Matroska" },
+          "tracks": [
+            { "id": 0, "type": "video", "codec": "HEVC", "properties": { "codec_id": "V_MPEGH/ISO/HEVC" } }
+          ]
+        }
+        """
+        let file = try MKVMergeInspector.decodeJSON(
+            Data(json.utf8),
+            fileURL: URL(fileURLWithPath: "/tmp/batch.mkv"),
+            autoExpand: true,
+            includeRawJSON: false
+        )
+        #expect(file.tracks.count == 1)
+        #expect(file.rawJSON.isEmpty)
+    }
 }

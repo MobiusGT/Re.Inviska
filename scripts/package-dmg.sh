@@ -22,15 +22,39 @@ fi
 RAW_VERSION="${RAW_VERSION#v}"
 VERSION="${RAW_VERSION:-1.0.0}"
 
+# Validate VERSION before interpolating into Info.plist XML
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "Error: invalid VERSION '$VERSION' (expected semver such as 1.0.0 or 1.2.3-beta.1)" >&2
+    exit 1
+fi
+
 TMP_WORK="$(mktemp -d)"
 MOUNT_DEV=""
+MOUNT_POINT=""
+ATTACH_PLIST=""
 
 cleanup() {
-    if [[ -n "$MOUNT_DEV" ]]; then
+    if [[ -n "${MOUNT_DEV:-}" ]]; then
         hdiutil detach "$MOUNT_DEV" -force >/dev/null 2>&1 || true
+    elif [[ -n "${MOUNT_POINT:-}" && -d "$MOUNT_POINT" ]]; then
+        hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+    elif [[ -n "${ATTACH_PLIST:-}" && -f "$ATTACH_PLIST" ]]; then
+        local fallback_dev=""
+        fallback_dev="$(plutil -extract system-entities.0.dev-entry raw -o - "$ATTACH_PLIST" 2>/dev/null || true)"
+        if [[ -z "$fallback_dev" ]]; then
+            fallback_dev="$(grep -A1 '<key>dev-entry</key>' "$ATTACH_PLIST" 2>/dev/null | sed -n 's/.*<string>\(\/dev\/disk[0-9]*\)<\/string>.*/\1/p' | head -n1 || true)"
+        fi
+        if [[ -n "$fallback_dev" ]]; then
+            hdiutil detach "$fallback_dev" -force >/dev/null 2>&1 || true
+        fi
     fi
-    rm -rf "$TMP_WORK"
+
+    if [[ -n "${TMP_WORK:-}" && -d "$TMP_WORK" ]]; then
+        rm -rf "$TMP_WORK"
+    fi
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 echo "==> Packaging ${DISPLAY_NAME} v${VERSION} (arm64)..."
@@ -46,20 +70,28 @@ if [[ ! -x "$BUILT_BINARY" ]]; then
     exit 1
 fi
 
+ARCH_INFO="$(file "$BUILT_BINARY")"
+if [[ "$ARCH_INFO" != *"arm64"* || "$ARCH_INFO" == *"x86_64"* ]]; then
+    echo "Error: expected arm64-only executable, got: $ARCH_INFO" >&2
+    exit 1
+fi
+
+STAGED_APP_BUNDLE="$TMP_WORK/Re.Inviska.app"
+STAGED_DMG_PATH="$TMP_WORK/$DMG_NAME"
+STAGED_SHA_PATH="$TMP_WORK/$DMG_NAME.sha256"
+
 echo "==> Generating AppIcon.icns..."
 ICONSET_DIR="$TMP_WORK/AppIcon.iconset"
 swift "$ROOT_DIR/scripts/generate-icon.swift" "$ICONSET_DIR"
-mkdir -p "$DIST_DIR"
-rm -rf "$APP_BUNDLE" "$DMG_PATH" "$SHA_PATH"
 
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+mkdir -p "$STAGED_APP_BUNDLE/Contents/MacOS" "$STAGED_APP_BUNDLE/Contents/Resources"
+iconutil -c icns "$ICONSET_DIR" -o "$STAGED_APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-echo "==> Assembling $APP_BUNDLE..."
-cp "$BUILT_BINARY" "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
-chmod +x "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
+echo "==> Assembling staged bundle ($STAGED_APP_BUNDLE)..."
+cp "$BUILT_BINARY" "$STAGED_APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
+chmod +x "$STAGED_APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+cat > "$STAGED_APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -279,14 +311,18 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> Ad-hoc signing $APP_BUNDLE (no sandbox entitlements)..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+echo "==> Validating Info.plist..."
+plutil -lint "$STAGED_APP_BUNDLE/Contents/Info.plist"
 
-echo "==> Creating styled DMG ($DMG_PATH)..."
+echo "==> Ad-hoc signing staged bundle (no sandbox entitlements)..."
+codesign --force --deep --sign - "$STAGED_APP_BUNDLE"
+codesign --verify --deep --strict "$STAGED_APP_BUNDLE"
+
+echo "==> Creating styled DMG..."
 STAGING_DIR="$TMP_WORK/dmg-staging"
 RW_DMG="$TMP_WORK/Re.Inviska-rw.dmg"
 mkdir -p "$STAGING_DIR"
-cp -R "$APP_BUNDLE" "$STAGING_DIR/Re.Inviska.app"
+cp -R "$STAGED_APP_BUNDLE" "$STAGING_DIR/Re.Inviska.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 # Calculate read-write DMG size (staged content + 24 MB headroom for .VolumeIcon.icns and .DS_Store)
@@ -327,7 +363,7 @@ if [[ -z "$MOUNT_DEV" || -z "$MOUNT_POINT" ]]; then
 fi
 
 echo "==> Applying custom volume icon..."
-cp "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$MOUNT_POINT/.VolumeIcon.icns"
+cp "$STAGED_APP_BUNDLE/Contents/Resources/AppIcon.icns" "$MOUNT_POINT/.VolumeIcon.icns"
 if command -v SetFile >/dev/null 2>&1; then
     SetFile -c icnC "$MOUNT_POINT/.VolumeIcon.icns" 2>/dev/null || true
     SetFile -a C "$MOUNT_POINT" 2>/dev/null || true
@@ -339,35 +375,38 @@ let mountPath = CommandLine.arguments[2]
 if let img = NSImage(contentsOfFile: iconPath) {
     _ = NSWorkspace.shared.setIcon(img, forFile: mountPath, options: [])
 }
-' "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$MOUNT_POINT" 2>/dev/null || true
+' "$STAGED_APP_BUNDLE/Contents/Resources/AppIcon.icns" "$MOUNT_POINT" 2>/dev/null || true
 
 # Configure Finder icon view layout cleanly (gracefully skipped in headless CI)
 if [[ -z "${CI:-}" ]]; then
     echo "==> Configuring Finder DMG window layout..."
     VOLUME_DISK_NAME="$(basename "$MOUNT_POINT")"
-    osascript <<APPLESCRIPT || echo "Note: skipping Finder DMG layout styling (Finder GUI unavailable)."
-with timeout of 15 seconds
-    tell application "Finder"
-        tell disk "${VOLUME_DISK_NAME}"
-            open
-            set current view of container window to icon view
-            set toolbar visible of container window to false
-            set statusbar visible of container window to false
-            try
-                set sidebar width of container window to 0
-            end try
-            set the bounds of container window to {200, 140, 740, 480}
-            set viewOptions to the icon view options of container window
-            set arrangement of viewOptions to not arranged
-            set icon size of viewOptions to 128
-            set position of item "Re.Inviska.app" of container window to {150, 165}
-            set position of item "Applications" of container window to {390, 165}
-            update without registering applications
-            delay 1
-            close
+    osascript - "$VOLUME_DISK_NAME" <<'APPLESCRIPT' || echo "Note: skipping Finder DMG layout styling (Finder GUI unavailable)."
+on run argv
+    set diskName to item 1 of argv
+    with timeout of 15 seconds
+        tell application "Finder"
+            tell disk diskName
+                open
+                set current view of container window to icon view
+                set toolbar visible of container window to false
+                set statusbar visible of container window to false
+                try
+                    set sidebar width of container window to 0
+                end try
+                set the bounds of container window to {200, 140, 740, 480}
+                set viewOptions to the icon view options of container window
+                set arrangement of viewOptions to not arranged
+                set icon size of viewOptions to 128
+                set position of item "Re.Inviska.app" of container window to {150, 165}
+                set position of item "Applications" of container window to {390, 165}
+                update without registering applications
+                delay 1
+                close
+            end tell
         end tell
-    end tell
-end timeout
+    end timeout
+end run
 APPLESCRIPT
 else
     echo "==> Headless CI detected; skipping Finder AppleScript styling."
@@ -376,12 +415,27 @@ fi
 sync
 hdiutil detach "$MOUNT_DEV" || hdiutil detach "$MOUNT_DEV" -force
 MOUNT_DEV=""
+MOUNT_POINT=""
+ATTACH_PLIST=""
 
 echo "==> Compressing final UDZO DMG..."
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH"
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$STAGED_DMG_PATH"
 
-echo "==> Generating SHA-256 checksum ($SHA_PATH)..."
-shasum -a 256 "dist/$DMG_NAME" > "$SHA_PATH"
+echo "==> Verifying compressed DMG..."
+hdiutil verify "$STAGED_DMG_PATH"
+
+echo "==> Generating SHA-256 checksum..."
+DMG_HASH="$(shasum -a 256 "$STAGED_DMG_PATH" | awk '{print $1}')"
+printf '%s  dist/%s\n' "$DMG_HASH" "$DMG_NAME" > "$STAGED_SHA_PATH"
+
+echo "==> Publishing verified artifacts to $DIST_DIR..."
+mkdir -p "$DIST_DIR"
+rm -rf "$APP_BUNDLE"
+mv "$STAGED_APP_BUNDLE" "$APP_BUNDLE"
+mv -f "$STAGED_DMG_PATH" "$DMG_PATH"
+mv -f "$STAGED_SHA_PATH" "$SHA_PATH"
+
+shasum -a 256 -c "$SHA_PATH"
 
 echo "==> Done! Packaged v${VERSION}:"
 echo "    App:    $APP_BUNDLE"

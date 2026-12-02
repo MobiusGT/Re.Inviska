@@ -184,4 +184,86 @@ struct FilenameFormatterTests {
         )
         #expect(noExt.path == "/tmp/out/README (1)")
     }
+
+    @Test("Blocks Unicode combining-mark slash traversal, absolute paths, dotfiles, and preserves legitimate Unicode")
+    func unicodeTraversalDotfilesAndContainment() {
+        let outDir = URL(fileURLWithPath: "/tmp/out", isDirectory: true)
+
+        // 1. Combining-mark '/' bypasses (U+034F CGJ, U+0301 acute, U+FE0F VS-16)
+        let cgjAttack = "../\u{034F}payload.ttf"
+        let acuteAttack = "../\u{0301}escape.ttf"
+        let vs16Attack = "../\u{FE0F}escape.ttf"
+        let nullAttack = "font\0evil.ttf"
+        let backslashAttack = "..\\evil.ttf"
+
+        for payload in [cgjAttack, acuteAttack, vs16Attack, nullAttack, backslashAttack] {
+            let sanitized = FilenameFormatter.sanitize(payload)
+            #expect(!sanitized.unicodeScalars.contains("/"))
+            #expect(!sanitized.unicodeScalars.contains("\\"))
+            #expect(!sanitized.unicodeScalars.contains("\0"))
+
+            let attachment = MKVAttachment(id: 7, fileName: payload)
+            let url = FilenameFormatter.attachmentOutputURL(
+                outputDirectory: outDir,
+                attachment: attachment,
+                extractToFontsFolder: true
+            )
+            #expect(url.standardizedFileURL.deletingLastPathComponent().path == "/tmp/out/Fonts")
+            #expect(!url.lastPathComponent.hasPrefix("."))
+            #expect(!url.lastPathComponent.unicodeScalars.contains("/"))
+        }
+
+        // 2. Leading dotfiles and special directory entries cannot overwrite hidden config files
+        for dotName in [".zshrc", ".zshenv", "..hidden", ".", "..", "..."] {
+            let att = MKVAttachment(id: 9, fileName: dotName)
+            let resolved = FilenameFormatter.attachmentOutputURL(
+                outputDirectory: outDir,
+                attachment: att,
+                extractToFontsFolder: false
+            )
+            #expect(resolved.standardizedFileURL.deletingLastPathComponent().path == "/tmp/out")
+            #expect(!resolved.lastPathComponent.hasPrefix("."))
+            #expect(resolved.lastPathComponent != "." && resolved.lastPathComponent != "..")
+        }
+
+        // 3. Direct containment check rejects raw absolute & traversal filenames and falls back safely
+        let escapedAbsolute = FilenameFormatter.containedOutputURL(
+            in: outDir,
+            fileName: "/etc/passwd",
+            fallbackFileName: "attachment_1"
+        )
+        #expect(escapedAbsolute.path == "/tmp/out/attachment_1")
+
+        let escapedTraversal = FilenameFormatter.containedOutputURL(
+            in: outDir,
+            fileName: "../outside.txt",
+            fallbackFileName: "attachment_2"
+        )
+        #expect(escapedTraversal.path == "/tmp/out/attachment_2")
+
+        // 4. Legitimate Unicode filenames (Japanese, accented characters, brackets, spaces) stay intact
+        let jpFont = MKVAttachment(id: 10, fileName: "[字幕] 進撃の巨人 Café (01) éüñ.otf")
+        let jpURL = FilenameFormatter.attachmentOutputURL(
+            outputDirectory: outDir,
+            attachment: jpFont,
+            extractToFontsFolder: true
+        )
+        #expect(jpURL.path == "/tmp/out/Fonts/[字幕] 進撃の巨人 Café (01) éüñ.otf")
+
+        var prefs = ExtractionPreferences()
+        prefs.includeTrackNameInFilenames = true
+        let jpTrack = MKVTrack(
+            id: 2,
+            type: .subtitles,
+            typeIndex: 1,
+            codec: "ASS",
+            codecID: "S_TEXT/ASS",
+            trackName: "日本語 [Signs & Songs] é",
+            language: "jpn"
+        )
+        #expect(
+            FilenameFormatter.trackFilename(baseName: "[SubGroup] 映画 (2026)", track: jpTrack, preferences: prefs)
+                == "[SubGroup] 映画 (2026)_track2_日本語 [Signs & Songs] é.jpn.ass"
+        )
+    }
 }

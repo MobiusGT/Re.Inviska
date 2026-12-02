@@ -35,6 +35,15 @@ final class ReInviskaAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        if let viewModel {
+            viewModel.shutdownForTermination()
+        } else {
+            ProcessRunner.terminateAllActiveProcesses()
+            MKVToolNixInstallerService.detachAllActiveMountsSync()
+        }
+    }
+
     func attach(viewModel: AppViewModel) {
         self.viewModel = viewModel
         drainPendingURLs()

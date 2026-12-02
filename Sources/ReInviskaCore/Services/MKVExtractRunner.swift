@@ -25,55 +25,114 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
 }
 
 public struct MKVExtractRunner: Sendable {
+    public static let maxDiagnosticsPerSeverity: Int = 100
+    public static let maxDiagnosticLineLength: Int = 2_048
+
     public init() {}
 
     /// Resolves output paths applying `plan.preferences.existingFileBehavior` (`Overwrite`, `Skip`, or `Auto-rename`)
     /// and assembles a single multi-mode `mkvextract <sourcePath> --gui-mode ...` argument array.
+    /// Rejects non-file URLs, normalizes all paths to absolute `/` paths (blocking `-` / `@` injection),
+    /// enforces non-negative track/attachment IDs, and asserts directory containment for every output target.
     public static func resolvePlan(
         _ plan: ExtractionPlan,
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
     ) -> ResolvedExtractionCommand {
-        let baseName = plan.sourceURL.deletingPathExtension().lastPathComponent
-        let outDir = plan.outputDirectory
+        guard plan.sourceURL.isFileURL, plan.outputDirectory.isFileURL else {
+            return ResolvedExtractionCommand(
+                arguments: [],
+                outputFiles: [],
+                skippedFiles: [],
+                requiresFontsSubfolder: false
+            )
+        }
+
+        let normalizedSourceURL = URL(fileURLWithPath: plan.sourceURL.path, isDirectory: false).standardizedFileURL
+        let sourcePath = normalizedSourceURL.path
+        let outDir = URL(fileURLWithPath: plan.outputDirectory.path, isDirectory: true).standardizedFileURL
+        let fontsDir = outDir.appendingPathComponent("Fonts", isDirectory: true).standardizedFileURL
+
+        guard sourcePath.hasPrefix("/"),
+              !sourcePath.hasPrefix("-"),
+              !sourcePath.hasPrefix("@"),
+              outDir.path.hasPrefix("/") else {
+            return ResolvedExtractionCommand(
+                arguments: [],
+                outputFiles: [],
+                skippedFiles: [],
+                requiresFontsSubfolder: false
+            )
+        }
+
+        let baseName = normalizedSourceURL.deletingPathExtension().lastPathComponent
         let behavior = plan.preferences.existingFileBehavior
 
-        var args: [String] = [plan.sourceURL.path, "--gui-mode"]
+        var args: [String] = [sourcePath, "--gui-mode"]
         var outputFiles: [URL] = []
         var skippedFiles: [URL] = []
         var reservedPaths: Set<String> = []
         var needsFontsFolder = false
 
-        func resolveTarget(_ targetURL: URL) -> URL? {
+        func isContained(_ url: URL, in expectedDirectory: URL) -> Bool {
+            let standardized = url.standardizedFileURL
+            let name = standardized.lastPathComponent
+            guard standardized.path.hasPrefix("/"),
+                  !name.isEmpty,
+                  name != ".",
+                  name != "..",
+                  !name.hasPrefix("."),
+                  !name.unicodeScalars.contains("/"),
+                  !name.unicodeScalars.contains("\0") else {
+                return false
+            }
+            return standardized.deletingLastPathComponent() == expectedDirectory.standardizedFileURL
+        }
+
+        func resolveTarget(_ targetURL: URL, expectedDirectory: URL) -> URL? {
+            let standardizedTarget = URL(fileURLWithPath: targetURL.path, isDirectory: false).standardizedFileURL
+            guard isContained(standardizedTarget, in: expectedDirectory) else {
+                return nil
+            }
             switch behavior {
             case .overwrite:
-                reservedPaths.insert(targetURL.standardizedFileURL.path)
-                return targetURL
+                reservedPaths.insert(standardizedTarget.path)
+                return standardizedTarget
             case .skip:
-                if fileExists(targetURL) || reservedPaths.contains(targetURL.standardizedFileURL.path) {
-                    skippedFiles.append(targetURL)
+                if fileExists(standardizedTarget) || reservedPaths.contains(standardizedTarget.path) {
+                    skippedFiles.append(standardizedTarget)
                     return nil
                 }
-                reservedPaths.insert(targetURL.standardizedFileURL.path)
-                return targetURL
+                reservedPaths.insert(standardizedTarget.path)
+                return standardizedTarget
             case .autoRename:
-                return FilenameFormatter.uniqueOutputURL(
-                    for: targetURL,
+                let unique = FilenameFormatter.uniqueOutputURL(
+                    for: standardizedTarget,
                     fileExists: fileExists,
                     reservedPaths: &reservedPaths
                 )
+                guard isContained(unique, in: expectedDirectory) else {
+                    return nil
+                }
+                return unique
             }
         }
 
-        if !plan.selectedTracks.isEmpty {
+        let validTracks = plan.selectedTracks.filter { $0.id >= 0 }
+
+        if !validTracks.isEmpty {
             var trackSpecs: [String] = []
-            for track in plan.selectedTracks {
+            for track in validTracks {
                 let filename = FilenameFormatter.trackFilename(
                     baseName: baseName,
                     track: track,
                     preferences: plan.preferences
                 )
-                let targetURL = outDir.appendingPathComponent(filename, isDirectory: false)
-                if let resolved = resolveTarget(targetURL) {
+                let targetURL = FilenameFormatter.containedOutputURL(
+                    in: outDir,
+                    fileName: filename,
+                    fallbackFileName: "track_\(track.id).\(CodecExtensionMapper.fileExtension(for: track.codecID))"
+                )
+                if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                     outputFiles.append(resolved)
                     trackSpecs.append("\(track.id):\(resolved.path)")
                 }
@@ -84,12 +143,16 @@ public struct MKVExtractRunner: Sendable {
             }
         }
 
-        if plan.extractTimecodes && !plan.selectedTracks.isEmpty {
+        if plan.extractTimecodes && !validTracks.isEmpty {
             var timecodeSpecs: [String] = []
-            for track in plan.selectedTracks {
+            for track in validTracks {
                 let filename = FilenameFormatter.timecodesFilename(baseName: baseName, trackID: track.id)
-                let targetURL = outDir.appendingPathComponent(filename, isDirectory: false)
-                if let resolved = resolveTarget(targetURL) {
+                let targetURL = FilenameFormatter.containedOutputURL(
+                    in: outDir,
+                    fileName: filename,
+                    fallbackFileName: "track_\(track.id)_timestamps.txt"
+                )
+                if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                     outputFiles.append(resolved)
                     timecodeSpecs.append("\(track.id):\(resolved.path)")
                 }
@@ -100,12 +163,16 @@ public struct MKVExtractRunner: Sendable {
             }
         }
 
-        if plan.extractCues && !plan.selectedTracks.isEmpty {
+        if plan.extractCues && !validTracks.isEmpty {
             var cueSpecs: [String] = []
-            for track in plan.selectedTracks {
+            for track in validTracks {
                 let filename = FilenameFormatter.cuesFilename(baseName: baseName, trackID: track.id)
-                let targetURL = outDir.appendingPathComponent(filename, isDirectory: false)
-                if let resolved = resolveTarget(targetURL) {
+                let targetURL = FilenameFormatter.containedOutputURL(
+                    in: outDir,
+                    fileName: filename,
+                    fallbackFileName: "track_\(track.id)_cues.cue"
+                )
+                if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                     outputFiles.append(resolved)
                     cueSpecs.append("\(track.id):\(resolved.path)")
                 }
@@ -121,8 +188,12 @@ public struct MKVExtractRunner: Sendable {
                 baseName: baseName,
                 format: plan.preferences.chapterFormat
             )
-            let targetURL = outDir.appendingPathComponent(filename, isDirectory: false)
-            if let resolved = resolveTarget(targetURL) {
+            let targetURL = FilenameFormatter.containedOutputURL(
+                in: outDir,
+                fileName: filename,
+                fallbackFileName: "chapters.\(plan.preferences.chapterFormat.fileExtension)"
+            )
+            if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                 outputFiles.append(resolved)
                 args.append("chapters")
                 if plan.preferences.chapterFormat == .ogmSimple {
@@ -134,8 +205,12 @@ public struct MKVExtractRunner: Sendable {
 
         if plan.extractTags {
             let filename = FilenameFormatter.tagsFilename(baseName: baseName)
-            let targetURL = outDir.appendingPathComponent(filename, isDirectory: false)
-            if let resolved = resolveTarget(targetURL) {
+            let targetURL = FilenameFormatter.containedOutputURL(
+                in: outDir,
+                fileName: filename,
+                fallbackFileName: "tags.xml"
+            )
+            if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                 outputFiles.append(resolved)
                 args.append("tags")
                 args.append(resolved.path)
@@ -144,23 +219,29 @@ public struct MKVExtractRunner: Sendable {
 
         if plan.extractCuesheet {
             let filename = FilenameFormatter.cuesheetFilename(baseName: baseName)
-            let targetURL = outDir.appendingPathComponent(filename, isDirectory: false)
-            if let resolved = resolveTarget(targetURL) {
+            let targetURL = FilenameFormatter.containedOutputURL(
+                in: outDir,
+                fileName: filename,
+                fallbackFileName: "cuesheet.cue"
+            )
+            if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                 outputFiles.append(resolved)
                 args.append("cuesheet")
                 args.append(resolved.path)
             }
         }
 
-        if !plan.selectedAttachments.isEmpty {
+        let validAttachments = plan.selectedAttachments.filter { $0.id >= 0 }
+        if !validAttachments.isEmpty {
+            let attachmentExpectedDir = plan.preferences.extractAttachmentsToFontsFolder ? fontsDir : outDir
             var attachmentSpecs: [String] = []
-            for attachment in plan.selectedAttachments {
+            for attachment in validAttachments {
                 let targetURL = FilenameFormatter.attachmentOutputURL(
                     outputDirectory: outDir,
                     attachment: attachment,
                     extractToFontsFolder: plan.preferences.extractAttachmentsToFontsFolder
                 )
-                if let resolved = resolveTarget(targetURL) {
+                if let resolved = resolveTarget(targetURL, expectedDirectory: attachmentExpectedDir) {
                     outputFiles.append(resolved)
                     attachmentSpecs.append("\(attachment.id):\(resolved.path)")
                     if plan.preferences.extractAttachmentsToFontsFolder {
@@ -259,14 +340,16 @@ public struct MKVExtractRunner: Sendable {
     }
 
     /// Executes a single-file multi-mode extraction plan, respecting `existingFileBehavior`.
+    /// Callers can supply a pre-resolved `ResolvedExtractionCommand` to avoid redundant filesystem `stat()` calls and TOCTOU.
     public func extract(
         plan: ExtractionPlan,
+        resolved preResolved: ResolvedExtractionCommand? = nil,
         mkvextractURL: URL,
         onMessage: @Sendable @escaping (MKVExtractGUIMessage) -> Void
     ) async throws -> ExtractionFileOutcome {
         guard !plan.isEmpty else { return .succeeded }
 
-        let resolved = Self.resolvePlan(plan)
+        let resolved = preResolved ?? Self.resolvePlan(plan)
 
         for skipped in resolved.skippedFiles {
             onMessage(.info("Skipped existing file: \(skipped.lastPathComponent)"))
@@ -277,13 +360,14 @@ public struct MKVExtractRunner: Sendable {
             return .succeeded
         }
 
+        let normalizedOutDir = URL(fileURLWithPath: plan.outputDirectory.path, isDirectory: true).standardizedFileURL
         try FileManager.default.createDirectory(
-            at: plan.outputDirectory,
+            at: normalizedOutDir,
             withIntermediateDirectories: true
         )
 
         if resolved.requiresFontsSubfolder {
-            let fontsDir = plan.outputDirectory.appendingPathComponent("Fonts", isDirectory: true)
+            let fontsDir = normalizedOutDir.appendingPathComponent("Fonts", isDirectory: true)
             try FileManager.default.createDirectory(
                 at: fontsDir,
                 withIntermediateDirectories: true
@@ -299,9 +383,9 @@ public struct MKVExtractRunner: Sendable {
             let message = Self.parseGUILine(rawLine)
             switch message {
             case .warning(let text):
-                diagnostics.withLock { $0.warnings.append(text) }
+                diagnostics.withLock { $0.recordWarning(text) }
             case .error(let text):
-                diagnostics.withLock { $0.errors.append(text) }
+                diagnostics.withLock { $0.recordError(text) }
             case .progress, .info:
                 break
             }
@@ -312,13 +396,48 @@ public struct MKVExtractRunner: Sendable {
         return Self.evaluateOutcome(
             exitCode: result.exitCode,
             wasCancelled: result.wasCancelled,
-            warnings: collected.warnings,
-            errors: collected.errors
+            warnings: collected.finalizedWarnings(),
+            errors: collected.finalizedErrors()
         )
     }
 
     private struct Diagnostics: Sendable {
         var warnings: [String] = []
         var errors: [String] = []
+        var totalWarnings: Int = 0
+        var totalErrors: Int = 0
+
+        mutating func recordWarning(_ text: String) {
+            totalWarnings += 1
+            if warnings.count < MKVExtractRunner.maxDiagnosticsPerSeverity {
+                warnings.append(Self.truncate(text))
+            }
+        }
+
+        mutating func recordError(_ text: String) {
+            totalErrors += 1
+            if errors.count < MKVExtractRunner.maxDiagnosticsPerSeverity {
+                errors.append(Self.truncate(text))
+            }
+        }
+
+        func finalizedWarnings() -> [String] {
+            guard totalWarnings > warnings.count else { return warnings }
+            var list = warnings
+            list.append("(+ \(totalWarnings - warnings.count) additional warning(s) omitted)")
+            return list
+        }
+
+        func finalizedErrors() -> [String] {
+            guard totalErrors > errors.count else { return errors }
+            var list = errors
+            list.append("(+ \(totalErrors - errors.count) additional error(s) omitted)")
+            return list
+        }
+
+        private static func truncate(_ text: String) -> String {
+            guard text.count > MKVExtractRunner.maxDiagnosticLineLength else { return text }
+            return String(text.prefix(MKVExtractRunner.maxDiagnosticLineLength)) + "…"
+        }
     }
 }

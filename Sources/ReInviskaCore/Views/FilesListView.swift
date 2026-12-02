@@ -45,9 +45,9 @@ public struct FilesListView: View {
                             .frame(width: geometry.size.width, height: geometry.size.height)
                     } else {
                         ScrollView([.vertical, .horizontal]) {
-                            LazyVStack(alignment: .leading, spacing: 2) {
-                                ForEach(model.files) { file in
-                                    fileSection(for: file)
+                            LazyVStack(alignment: .leading, spacing: 1) {
+                                ForEach(model.visibleFilesListRows) { row in
+                                    rowView(for: row)
                                 }
                             }
                             .padding(8)
@@ -130,316 +130,91 @@ public struct FilesListView: View {
     }
 
     @ViewBuilder
-    private func fileSection(for file: MKVFile) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            fileHeaderRow(for: file)
-
-            if file.isExpanded {
-                ForEach(file.tracks) { track in
-                    trackRow(file: file, track: track)
-                }
-
-                if file.hasChapters {
-                    chaptersRow(file: file)
-                }
-
-                if model.preferences.detectTagsAndCuesheets && file.hasCuesheet {
-                    cuesheetRow(file: file)
-                }
-
-                if file.hasTags {
-                    tagsRow(file: file)
-                }
-
-                if file.hasAttachments {
-                    attachmentsSection(for: file)
-                }
-            }
-        }
-        .padding(.bottom, 4)
-    }
-
-    private func fileHeaderRow(for file: MKVFile) -> some View {
-        let isSelected = model.selectedFileIDs.contains(file.id)
-        let selectionFill: Color = if isSelected {
-            appearsActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.14)
-        } else {
-            .clear
-        }
-
-        return HStack(spacing: 6) {
-            Button {
-                model.toggleFileExpanded(id: file.id)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(file.isExpanded ? 90 : 0))
-                    .frame(width: 16, height: 16)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(file.isExpanded ? "Collapse \(file.fileName)" : "Expand \(file.fileName)")
-
-            Image(systemName: "film")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-
-            Text(file.fileName)
-                .font(.body.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer(minLength: 8)
-        }
-        .padding(.vertical, 3)
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(selectionFill)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            isListFocused = true
-            model.selectFile(id: file.id, extendingSelection: false, rangeSelection: false)
-            model.toggleFileExpanded(id: file.id)
-        }
-        .onTapGesture(count: 1) {
-            let flags = NSApp.currentEvent?.modifierFlags ?? []
-            isListFocused = true
-            model.selectFile(
-                id: file.id,
-                extendingSelection: flags.contains(.command),
-                rangeSelection: flags.contains(.shift)
+    private func rowView(for row: FilesListRow) -> some View {
+        switch row {
+        case .fileHeader(let fileID, let fileName, let isExpanded, let isFirst):
+            let isSelected = model.selectedFileIDs.contains(fileID)
+            let multiSelectedCount = (isSelected && model.selectedFileIDs.count > 1) ? model.selectedFileIDs.count : 0
+            FileHeaderRowView(
+                fileName: fileName,
+                isExpanded: isExpanded,
+                isFirst: isFirst,
+                isSelected: isSelected,
+                multiSelectedCount: multiSelectedCount,
+                appearsActive: appearsActive,
+                onToggleExpanded: { model.toggleFileExpanded(id: fileID) },
+                onSingleTap: { extending, range in
+                    isListFocused = true
+                    model.selectFile(id: fileID, extendingSelection: extending, rangeSelection: range)
+                },
+                onDoubleTap: {
+                    isListFocused = true
+                    model.selectFile(id: fileID, extendingSelection: false, rangeSelection: false)
+                    model.toggleFileExpanded(id: fileID)
+                },
+                onRemoveSingle: { model.removeFile(id: fileID) },
+                onRemoveSelected: { model.removeSelectedFiles() },
+                onRevealInFinder: { model.revealFileInFinder(id: fileID) },
+                onShowJSON: { model.presentJSONInspector(forFileID: fileID) }
             )
-        }
-        .contextMenu {
-            if model.selectedFileIDs.count > 1 && model.selectedFileIDs.contains(file.id) {
-                Button("Remove \(model.selectedFileIDs.count) Selected Files", systemImage: "trash", role: .destructive) {
-                    model.removeSelectedFiles()
-                }
-            } else {
-                Button("Remove File", systemImage: "trash", role: .destructive) {
-                    model.removeFile(id: file.id)
-                }
-            }
-            Button("Reveal in Finder", systemImage: "folder") {
-                model.revealFileInFinder(file)
-            }
-            Divider()
-            Button("Show mkvmerge JSON", systemImage: "curlybraces") {
-                model.jsonInspectorFile = file
-            }
-        }
-    }
+            .equatable()
 
-    private func trackRow(file: MKVFile, track: MKVTrack) -> some View {
-        HStack(spacing: 6) {
-            Toggle(
-                isOn: Binding(
-                    get: { track.isSelected },
-                    set: { model.setTrackSelected(fileID: file.id, trackID: track.id, isSelected: $0) }
-                )
-            ) {
-                EmptyView()
-            }
-            .toggleStyle(.checkbox)
-            .labelsHidden()
-
-            Text(track.inviskaRowTitle)
-                .font(.body)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-
-            if track.isDefault {
-                flagBadge("Default")
-            }
-
-            if track.isForced {
-                flagBadge("Forced")
-            }
-
-            Spacer(minLength: 8)
-        }
-        .padding(.leading, 24)
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            model.setTrackSelected(fileID: file.id, trackID: track.id, isSelected: !track.isSelected)
-        }
-    }
-
-    private func chaptersRow(file: MKVFile) -> some View {
-        HStack(spacing: 6) {
-            Toggle(
-                isOn: Binding(
-                    get: { file.extractChapters },
-                    set: { model.setChaptersSelected(fileID: file.id, isSelected: $0) }
-                )
-            ) {
-                EmptyView()
-            }
-            .toggleStyle(.checkbox)
-            .labelsHidden()
-
-            Text("Chapters - Number of Entries: \(file.chaptersCount)")
-                .font(.body)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-
-            Spacer(minLength: 8)
-        }
-        .padding(.leading, 24)
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            model.setChaptersSelected(fileID: file.id, isSelected: !file.extractChapters)
-        }
-    }
-
-    private func cuesheetRow(file: MKVFile) -> some View {
-        HStack(spacing: 6) {
-            Toggle(
-                isOn: Binding(
-                    get: { file.extractCuesheet },
-                    set: { model.setCuesheetSelected(fileID: file.id, isSelected: $0) }
-                )
-            ) {
-                EmptyView()
-            }
-            .toggleStyle(.checkbox)
-            .labelsHidden()
-
-            Text("Cuesheet")
-                .font(.body)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-        }
-        .padding(.leading, 24)
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            model.setCuesheetSelected(fileID: file.id, isSelected: !file.extractCuesheet)
-        }
-    }
-
-    private func tagsRow(file: MKVFile) -> some View {
-        HStack(spacing: 6) {
-            Toggle(
-                isOn: Binding(
-                    get: { file.extractTags },
-                    set: { model.setTagsSelected(fileID: file.id, isSelected: $0) }
-                )
-            ) {
-                EmptyView()
-            }
-            .toggleStyle(.checkbox)
-            .labelsHidden()
-
-            Text("Tags")
-                .font(.body)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-        }
-        .padding(.leading, 24)
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            model.setTagsSelected(fileID: file.id, isSelected: !file.extractTags)
-        }
-    }
-
-    @ViewBuilder
-    private func attachmentsSection(for file: MKVFile) -> some View {
-        HStack(spacing: 6) {
-            Button {
-                model.toggleAttachmentsExpanded(id: file.id)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(file.isAttachmentsExpanded ? 90 : 0))
-                    .frame(width: 14, height: 14)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(file.isAttachmentsExpanded ? "Collapse attachments" : "Expand attachments")
-
-            TriStateCheckbox(
-                state: file.attachmentsSelectionState,
-                accessibilityLabel: "Attachments (\(file.attachments.count))"
-            ) {
-                model.toggleAllAttachments(fileID: file.id)
-            }
-            .frame(width: 16, height: 16)
-
-            Text("Attachments (\(file.attachments.count))")
-                .font(.body)
-                .lineLimit(1)
-                .onTapGesture {
-                    model.toggleAllAttachments(fileID: file.id)
-                }
-
-            Spacer(minLength: 8)
-        }
-        .padding(.leading, 22)
-        .padding(.vertical, 2)
-
-        if file.isAttachmentsExpanded {
-            ForEach(file.attachments) { attachment in
-                HStack(spacing: 6) {
-                    Toggle(
-                        isOn: Binding(
-                            get: { attachment.isSelected },
-                            set: { model.setAttachmentSelected(fileID: file.id, attachmentID: attachment.id, isSelected: $0) }
-                        )
-                    ) {
-                        EmptyView()
-                    }
-                    .toggleStyle(.checkbox)
-                    .labelsHidden()
-
-                    Text(attachment.fileName)
-                        .font(.body)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    if let size = attachment.size, size > 0 {
-                        Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-
-                    Spacer(minLength: 8)
-                }
-                .padding(.leading, 56)
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    model.setAttachmentSelected(
-                        fileID: file.id,
-                        attachmentID: attachment.id,
-                        isSelected: !attachment.isSelected
-                    )
-                }
-            }
-        }
-    }
-
-    private func flagBadge(_ title: String) -> some View {
-        Text(title)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.secondary.opacity(0.14))
+        case .track(let fileID, let trackID, let title, let isDefault, let isForced, let isSelected):
+            TrackRowView(
+                title: title,
+                isDefault: isDefault,
+                isForced: isForced,
+                isSelected: isSelected,
+                onSetSelected: { model.setTrackSelected(fileID: fileID, trackID: trackID, isSelected: $0) }
             )
+            .equatable()
+
+        case .chapters(let fileID, let chaptersCount, let isSelected):
+            MetadataCheckboxRowView(
+                title: "Chapters - Number of Entries: \(chaptersCount)",
+                fixedHorizontal: true,
+                isSelected: isSelected,
+                onSetSelected: { model.setChaptersSelected(fileID: fileID, isSelected: $0) }
+            )
+            .equatable()
+
+        case .cuesheet(let fileID, let isSelected):
+            MetadataCheckboxRowView(
+                title: "Cuesheet",
+                fixedHorizontal: false,
+                isSelected: isSelected,
+                onSetSelected: { model.setCuesheetSelected(fileID: fileID, isSelected: $0) }
+            )
+            .equatable()
+
+        case .tags(let fileID, let isSelected):
+            MetadataCheckboxRowView(
+                title: "Tags",
+                fixedHorizontal: false,
+                isSelected: isSelected,
+                onSetSelected: { model.setTagsSelected(fileID: fileID, isSelected: $0) }
+            )
+            .equatable()
+
+        case .attachmentsHeader(let fileID, let count, let isExpanded, let selectionState):
+            AttachmentsHeaderRowView(
+                count: count,
+                isExpanded: isExpanded,
+                selectionState: selectionState,
+                onToggleExpanded: { model.toggleAttachmentsExpanded(id: fileID) },
+                onToggleAll: { model.toggleAllAttachments(fileID: fileID) }
+            )
+            .equatable()
+
+        case .attachment(let fileID, let attachmentID, let fileName, let formattedSize, let isSelected):
+            AttachmentRowView(
+                fileName: fileName,
+                formattedSize: formattedSize,
+                isSelected: isSelected,
+                onSetSelected: { model.setAttachmentSelected(fileID: fileID, attachmentID: attachmentID, isSelected: $0) }
+            )
+            .equatable()
+        }
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
@@ -460,20 +235,347 @@ public struct FilesListView: View {
         return true
     }
 
+    /// Validates a dragged/dropped `NSItemProvider` payload and returns a standardized local `file://` URL,
+    /// rejecting non-file URLs and relative strings (such as `--option` or `@file` payloads).
+    nonisolated public static func validatedDroppedFileURL(from item: Any?) -> URL? {
+        if let data = item as? Data {
+            guard let url = URL(dataRepresentation: data, relativeTo: nil),
+                  url.isFileURL else {
+                return nil
+            }
+            let standardized = url.standardizedFileURL
+            return standardized.path.hasPrefix("/") ? standardized : nil
+        }
+
+        if let url = item as? URL {
+            guard url.isFileURL else { return nil }
+            let standardized = url.standardizedFileURL
+            return standardized.path.hasPrefix("/") ? standardized : nil
+        }
+
+        if let str = item as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let url = URL(string: trimmed), url.isFileURL {
+                let standardized = url.standardizedFileURL
+                return standardized.path.hasPrefix("/") ? standardized : nil
+            }
+            if trimmed.hasPrefix("/") {
+                return URL(fileURLWithPath: trimmed).standardizedFileURL
+            }
+            return nil
+        }
+
+        return nil
+    }
+
     private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
         await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data,
-                   let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
-                } else if let url = item as? URL {
-                    continuation.resume(returning: url)
-                } else if let str = item as? String, let url = URL(string: str) {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(returning: nil)
-                }
+                continuation.resume(returning: Self.validatedDroppedFileURL(from: item))
             }
         }
+    }
+}
+
+// MARK: - Lightweight Equatable Leaf Row Views
+
+private struct FileHeaderRowView: View, Equatable {
+    let fileName: String
+    let isExpanded: Bool
+    let isFirst: Bool
+    let isSelected: Bool
+    let multiSelectedCount: Int
+    let appearsActive: Bool
+    let onToggleExpanded: () -> Void
+    let onSingleTap: (Bool, Bool) -> Void
+    let onDoubleTap: () -> Void
+    let onRemoveSingle: () -> Void
+    let onRemoveSelected: () -> Void
+    let onRevealInFinder: () -> Void
+    let onShowJSON: () -> Void
+
+    nonisolated static func == (lhs: FileHeaderRowView, rhs: FileHeaderRowView) -> Bool {
+        lhs.fileName == rhs.fileName
+            && lhs.isExpanded == rhs.isExpanded
+            && lhs.isFirst == rhs.isFirst
+            && lhs.isSelected == rhs.isSelected
+            && lhs.multiSelectedCount == rhs.multiSelectedCount
+            && lhs.appearsActive == rhs.appearsActive
+    }
+
+    var body: some View {
+        let selectionFill: Color = if isSelected {
+            appearsActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.14)
+        } else {
+            .clear
+        }
+
+        HStack(spacing: 6) {
+            Button(action: onToggleExpanded) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "Collapse \(fileName)" : "Expand \(fileName)")
+
+            Image(systemName: "film")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+            Text(fileName)
+                .font(.body.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 8)
+        }
+        .padding(.vertical, 3)
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(selectionFill)
+        )
+        .padding(.top, isFirst ? 0 : 5)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            onDoubleTap()
+        }
+        .onTapGesture(count: 1) {
+            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            onSingleTap(flags.contains(.command), flags.contains(.shift))
+        }
+        .contextMenu {
+            if multiSelectedCount > 1 {
+                Button("Remove \(multiSelectedCount) Selected Files", systemImage: "trash", role: .destructive) {
+                    onRemoveSelected()
+                }
+            } else {
+                Button("Remove File", systemImage: "trash", role: .destructive) {
+                    onRemoveSingle()
+                }
+            }
+            Button("Reveal in Finder", systemImage: "folder") {
+                onRevealInFinder()
+            }
+            Divider()
+            Button("Show mkvmerge JSON", systemImage: "curlybraces") {
+                onShowJSON()
+            }
+        }
+    }
+}
+
+private struct TrackRowView: View, Equatable {
+    let title: String
+    let isDefault: Bool
+    let isForced: Bool
+    let isSelected: Bool
+    let onSetSelected: (Bool) -> Void
+
+    nonisolated static func == (lhs: TrackRowView, rhs: TrackRowView) -> Bool {
+        lhs.title == rhs.title
+            && lhs.isDefault == rhs.isDefault
+            && lhs.isForced == rhs.isForced
+            && lhs.isSelected == rhs.isSelected
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle(
+                isOn: Binding(
+                    get: { isSelected },
+                    set: { onSetSelected($0) }
+                )
+            ) {
+                EmptyView()
+            }
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+
+            Text(title)
+                .font(.body)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if isDefault {
+                RowFlagBadge(title: "Default")
+            }
+
+            if isForced {
+                RowFlagBadge(title: "Forced")
+            }
+
+            Spacer(minLength: 8)
+        }
+        .padding(.leading, 24)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onSetSelected(!isSelected)
+        }
+    }
+}
+
+private struct MetadataCheckboxRowView: View, Equatable {
+    let title: String
+    let fixedHorizontal: Bool
+    let isSelected: Bool
+    let onSetSelected: (Bool) -> Void
+
+    nonisolated static func == (lhs: MetadataCheckboxRowView, rhs: MetadataCheckboxRowView) -> Bool {
+        lhs.title == rhs.title
+            && lhs.fixedHorizontal == rhs.fixedHorizontal
+            && lhs.isSelected == rhs.isSelected
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle(
+                isOn: Binding(
+                    get: { isSelected },
+                    set: { onSetSelected($0) }
+                )
+            ) {
+                EmptyView()
+            }
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+
+            if fixedHorizontal {
+                Text(title)
+                    .font(.body)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            } else {
+                Text(title)
+                    .font(.body)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+        }
+        .padding(.leading, 24)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onSetSelected(!isSelected)
+        }
+    }
+}
+
+private struct AttachmentsHeaderRowView: View, Equatable {
+    let count: Int
+    let isExpanded: Bool
+    let selectionState: TriStateSelection
+    let onToggleExpanded: () -> Void
+    let onToggleAll: () -> Void
+
+    nonisolated static func == (lhs: AttachmentsHeaderRowView, rhs: AttachmentsHeaderRowView) -> Bool {
+        lhs.count == rhs.count
+            && lhs.isExpanded == rhs.isExpanded
+            && lhs.selectionState == rhs.selectionState
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onToggleExpanded) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "Collapse attachments" : "Expand attachments")
+
+            TriStateCheckbox(
+                state: selectionState,
+                accessibilityLabel: "Attachments (\(count))"
+            ) {
+                onToggleAll()
+            }
+            .frame(width: 16, height: 16)
+
+            Text("Attachments (\(count))")
+                .font(.body)
+                .lineLimit(1)
+                .onTapGesture {
+                    onToggleAll()
+                }
+
+            Spacer(minLength: 8)
+        }
+        .padding(.leading, 22)
+        .padding(.vertical, 2)
+    }
+}
+
+private struct AttachmentRowView: View, Equatable {
+    let fileName: String
+    let formattedSize: String?
+    let isSelected: Bool
+    let onSetSelected: (Bool) -> Void
+
+    nonisolated static func == (lhs: AttachmentRowView, rhs: AttachmentRowView) -> Bool {
+        lhs.fileName == rhs.fileName
+            && lhs.formattedSize == rhs.formattedSize
+            && lhs.isSelected == rhs.isSelected
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle(
+                isOn: Binding(
+                    get: { isSelected },
+                    set: { onSetSelected($0) }
+                )
+            ) {
+                EmptyView()
+            }
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+
+            Text(fileName)
+                .font(.body)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if let formattedSize {
+                Text(formattedSize)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            Spacer(minLength: 8)
+        }
+        .padding(.leading, 56)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onSetSelected(!isSelected)
+        }
+    }
+}
+
+private struct RowFlagBadge: View, Equatable {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.secondary.opacity(0.14))
+            )
     }
 }

@@ -1,10 +1,12 @@
 import Compression
 import Foundation
 
-public enum GzipError: LocalizedError, Sendable {
+public enum GzipError: LocalizedError, Sendable, Equatable {
     case truncatedHeader
     case unsupportedCompressionMethod(UInt8)
     case decompressionFailed
+    case outputLimitExceeded(limit: Int)
+    case checksumMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -14,25 +16,43 @@ public enum GzipError: LocalizedError, Sendable {
             return "Unsupported gzip compression method (\(method))."
         case .decompressionFailed:
             return "Failed to decompress gzip payload."
+        case .outputLimitExceeded(let limit):
+            return "Decompressed gzip payload exceeded the maximum allowed size (\(limit) bytes)."
+        case .checksumMismatch:
+            return "Gzip trailer CRC32 or uncompressed length verification failed."
         }
     }
 }
 
 public enum GzipDecompressor: Sendable {
+    /// Default 4 MB decompressed payload cap (well above MKVToolNix's few-KB release XML).
+    public static let defaultMaxOutputBytes: Int = 4 * 1024 * 1024
+
     public static func isGzipCompressed(_ data: Data) -> Bool {
         data.count >= 2 && data[data.startIndex] == 0x1F && data[data.index(after: data.startIndex)] == 0x8B
     }
 
     /// Decompresses RFC 1952 gzip data using Apple's `Compression` framework.
-    /// If `data` does not start with gzip magic bytes (`1F 8B`), returns `data` unchanged.
-    public static func decompressIfNeeded(_ data: Data) throws -> Data {
+    /// If `data` does not start with gzip magic bytes (`1F 8B`), enforces `maxOutputBytes` and returns `data` unchanged.
+    public static func decompressIfNeeded(
+        _ data: Data,
+        maxOutputBytes: Int = defaultMaxOutputBytes
+    ) throws -> Data {
+        let limit = max(0, maxOutputBytes)
         guard isGzipCompressed(data) else {
+            guard data.count <= limit else {
+                throw GzipError.outputLimitExceeded(limit: limit)
+            }
             return data
         }
-        return try decompress(data)
+        return try decompress(data, maxOutputBytes: limit)
     }
 
-    public static func decompress(_ data: Data) throws -> Data {
+    public static func decompress(
+        _ data: Data,
+        maxOutputBytes: Int = defaultMaxOutputBytes
+    ) throws -> Data {
+        let limit = max(0, maxOutputBytes)
         let bytes = [UInt8](data)
         guard bytes.count >= 18 else {
             throw GzipError.truncatedHeader
@@ -84,7 +104,23 @@ public enum GzipDecompressor: Sendable {
             throw GzipError.truncatedHeader
         }
 
-        let deflatePayloadCount = bytes.count - offset - 8
+        let trailerStart = bytes.count - 8
+        let expectedCRC32: UInt32 =
+            UInt32(bytes[trailerStart])
+            | (UInt32(bytes[trailerStart + 1]) << 8)
+            | (UInt32(bytes[trailerStart + 2]) << 16)
+            | (UInt32(bytes[trailerStart + 3]) << 24)
+        let expectedISIZE: UInt32 =
+            UInt32(bytes[trailerStart + 4])
+            | (UInt32(bytes[trailerStart + 5]) << 8)
+            | (UInt32(bytes[trailerStart + 6]) << 16)
+            | (UInt32(bytes[trailerStart + 7]) << 24)
+
+        let deflatePayloadCount = trailerStart - offset
+        guard deflatePayloadCount > 0 else {
+            throw GzipError.decompressionFailed
+        }
+
         let dummy = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
         defer { dummy.deallocate() }
 
@@ -117,15 +153,23 @@ public enum GzipDecompressor: Sendable {
             while true {
                 stream.dst_ptr = dstBuffer
                 stream.dst_size = chunkSize
+                let previousSrcSize = stream.src_size
 
                 let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                 let produced = chunkSize - stream.dst_size
                 if produced > 0 {
+                    guard output.count <= limit - produced else {
+                        throw GzipError.outputLimitExceeded(limit: limit)
+                    }
                     output.append(dstBuffer, count: produced)
                 }
 
                 switch status {
                 case COMPRESSION_STATUS_OK:
+                    // Prevent infinite CPU spin on truncated or malformed streams making no progress.
+                    if produced == 0 && (stream.src_size == 0 || stream.src_size == previousSrcSize) {
+                        throw GzipError.decompressionFailed
+                    }
                     continue
                 case COMPRESSION_STATUS_END:
                     return
@@ -135,6 +179,36 @@ public enum GzipDecompressor: Sendable {
             }
         }
 
+        let actualISIZE = UInt32(truncatingIfNeeded: output.count)
+        let actualCRC32 = crc32(output)
+        guard actualISIZE == expectedISIZE && actualCRC32 == expectedCRC32 else {
+            throw GzipError.checksumMismatch
+        }
+
         return output
     }
+
+    /// Computes the standard IEEE 802.3 CRC-32 checksum used by RFC 1952 gzip trailers.
+    public static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            let idx = Int((crc ^ UInt32(byte)) & 0xFF)
+            crc = crc32Table[idx] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    private static let crc32Table: [UInt32] = {
+        (0..<256).map { index -> UInt32 in
+            var c = UInt32(index)
+            for _ in 0..<8 {
+                if (c & 1) != 0 {
+                    c = 0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >>= 1
+                }
+            }
+            return c
+        }
+    }()
 }

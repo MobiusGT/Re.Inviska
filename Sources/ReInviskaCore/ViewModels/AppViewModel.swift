@@ -1,11 +1,16 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import UniformTypeIdentifiers
 
 @MainActor
 @Observable
 public final class AppViewModel {
+    public static let maxLogEntriesTarget: Int = 2_000
+    public static let maxLogEntriesTrimThreshold: Int = 2_500
+    public static let maxLogMessageLength: Int = 4_096
+
     // MARK: - Persistent Keys
 
     private enum DefaultsKey {
@@ -25,11 +30,13 @@ public final class AppViewModel {
 
     public var files: [MKVFile] = [] {
         didSet {
-            let validIDs = Set(files.map(\.id))
-            selectedFileIDs.formIntersection(validIDs)
-            syncMenuState()
+            handleFilesDidChange(oldCount: oldValue.count)
         }
     }
+
+    public private(set) var batchExtractItems: [BatchExtractItem] = []
+    public private(set) var hasAnyCheckedItem: Bool = false
+    public private(set) var visibleFilesListRows: [FilesListRow] = []
 
     public var selectedFileIDs: Set<UUID> = []
     @ObservationIgnored private var lastSelectedFileID: UUID?
@@ -52,6 +59,9 @@ public final class AppViewModel {
                 userDefaults.removeObject(forKey: DefaultsKey.outputDirectoryPath)
             } else {
                 userDefaults.set(outputDirectoryPath, forKey: DefaultsKey.outputDirectoryPath)
+            }
+            if oldValue.detectTagsAndCuesheets != preferences.detectTagsAndCuesheets {
+                rebuildDerivedState(recomputeBatch: true)
             }
             if !oldValue.detectTagsAndCuesheets && preferences.detectTagsAndCuesheets {
                 reprobeCuesheetsForLoadedFiles()
@@ -94,6 +104,7 @@ public final class AppViewModel {
     public var batchRunState: BatchRunState = .idle {
         didSet { syncMenuState() }
     }
+    public private(set) var hasCompletedExtraction: Bool = false
     public var currentFileName: String = ""
     public var currentFileProgress: Double = 0
     public var currentFileIndex: Int = 0
@@ -117,6 +128,10 @@ public final class AppViewModel {
     @ObservationIgnored private let installerService: MKVToolNixInstallerService
     @ObservationIgnored private var activeExtractionTask: Task<Void, Never>?
     @ObservationIgnored private var activeInstallTask: Task<Void, Never>?
+    @ObservationIgnored private var activeAuxiliaryTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeScanCount: Int = 0
+    @ObservationIgnored private var isUpdatingExpansionOnly: Bool = false
+    @ObservationIgnored internal var filesMutationCount: Int = 0
     @ObservationIgnored private var queuedOpenURLs: [URL] = []
     @ObservationIgnored private var didFinishInitialToolCheck: Bool = false
 
@@ -149,6 +164,26 @@ public final class AppViewModel {
         syncMenuState()
     }
 
+    // MARK: - Shutdown Cleanup
+
+    /// Cancels all in-flight tasks, terminates active child processes, and detaches any mounted installer DMGs.
+    /// Invoked from `NSApplicationDelegate.applicationWillTerminate(_:)`.
+    public func shutdownForTermination() {
+        activeExtractionTask?.cancel()
+        activeExtractionTask = nil
+
+        activeInstallTask?.cancel()
+        activeInstallTask = nil
+
+        for (_, task) in activeAuxiliaryTasks {
+            task.cancel()
+        }
+        activeAuxiliaryTasks.removeAll()
+
+        ProcessRunner.terminateAllActiveProcesses()
+        MKVToolNixInstallerService.detachAllActiveMountsSync()
+    }
+
     // MARK: - Computed Properties
 
     public var isToolsReady: Bool {
@@ -166,10 +201,6 @@ public final class AppViewModel {
         batchRunState == .running
     }
 
-    public var hasAnyCheckedItem: Bool {
-        files.contains { $0.hasAnySelection(detectTagsAndCuesheets: preferences.detectTagsAndCuesheets) }
-    }
-
     public var canBeginExtraction: Bool {
         !isExtracting && isToolsReady && hasAnyCheckedItem
     }
@@ -183,44 +214,6 @@ public final class AppViewModel {
             let completed = Double(max(currentFileIndex - 1, 0))
             return min(max((completed + currentFileProgress) / Double(totalFilesInBatch), 0), 1)
         }
-    }
-
-    public var batchExtractItems: [BatchExtractItem] {
-        guard !files.isEmpty else { return [] }
-
-        var items: [BatchExtractItem] = []
-
-        let trackOrder: [MKVTrackType] = [.video, .audio, .subtitles]
-        for trackType in trackOrder {
-            let maxCount = files.map { file in
-                file.tracks.count { $0.type == trackType }
-            }.max() ?? 0
-
-            if maxCount > 0 {
-                for index in 1...maxCount {
-                    let key = BatchExtractKey.track(type: trackType, index: index)
-                    items.append(BatchExtractItem(key: key, selectionState: selectionState(for: key)))
-                }
-            }
-        }
-
-        if files.contains(where: \.hasChapters) {
-            items.append(BatchExtractItem(key: .chapters, selectionState: selectionState(for: .chapters)))
-        }
-
-        if preferences.detectTagsAndCuesheets && files.contains(where: \.hasCuesheet) {
-            items.append(BatchExtractItem(key: .cuesheet, selectionState: selectionState(for: .cuesheet)))
-        }
-
-        if files.contains(where: \.hasTags) {
-            items.append(BatchExtractItem(key: .tags, selectionState: selectionState(for: .tags)))
-        }
-
-        if files.contains(where: \.hasAttachments) {
-            items.append(BatchExtractItem(key: .attachments, selectionState: selectionState(for: .attachments)))
-        }
-
-        return items
     }
 
     // MARK: - Startup & Tool Discovery
@@ -241,8 +234,8 @@ public final class AppViewModel {
             queuedOpenURLs.append(contentsOf: urls)
             return
         }
-        Task {
-            await addURLs(urls)
+        trackTask { model in
+            await model.addURLs(urls)
         }
     }
 
@@ -277,13 +270,14 @@ public final class AppViewModel {
 
         activeInstallTask = Task { [weak self] in
             guard let model = self else { return }
+            defer { model.activeInstallTask = nil }
             do {
                 let version = try await model.installerService.installOrUpdateOfficial { [weak model] progress in
                     Task { @MainActor in
                         model?.installerProgress = progress
                     }
                 }
-                model.appendLog(.info, "Installed official MKVToolNix v\(version) into Application Support.")
+                model.appendLog(.info, "Installed MKVToolNix v\(version) via MKVToolNix Installer.")
                 // Clear custom dir if user was missing tools so app-managed install becomes active immediately.
                 if !model.toolDiscovery.isReady && !model.customToolsDirectoryPath.isEmpty {
                     model.customToolsDirectoryPath = ""
@@ -294,7 +288,7 @@ public final class AppViewModel {
                     model.installerProgress = InstallerProgress(stage: .idle)
                 } else {
                     model.installerProgress = InstallerProgress(stage: .failed(error.localizedDescription))
-                    model.appendLog(.error, "Official MKVToolNix install failed: \(error.localizedDescription)")
+                    model.appendLog(.error, "MKVToolNix Installer failed: \(error.localizedDescription)")
                 }
             }
         }
@@ -308,7 +302,10 @@ public final class AppViewModel {
 
         activeInstallTask = Task { [weak self] in
             guard let model = self else { return }
-            defer { model.isInstallingViaHomebrew = false }
+            defer {
+                model.isInstallingViaHomebrew = false
+                model.activeInstallTask = nil
+            }
             do {
                 try await model.installerService.installOrUpdateViaHomebrew { [weak model] line in
                     Task { @MainActor in
@@ -319,23 +316,27 @@ public final class AppViewModel {
                 let version = model.toolDiscovery.installedVersion ?? "latest"
                 model.installerProgress = InstallerProgress(stage: .completed(version: version))
             } catch {
-                model.installerProgress = InstallerProgress(stage: .failed(error.localizedDescription))
-                model.appendLog(.error, "Homebrew MKVToolNix install failed: \(error.localizedDescription)")
+                if Task.isCancelled {
+                    model.installerProgress = InstallerProgress(stage: .idle)
+                } else {
+                    model.installerProgress = InstallerProgress(stage: .failed(error.localizedDescription))
+                    model.appendLog(.error, "Homebrew MKVToolNix install failed: \(error.localizedDescription)")
+                }
             }
         }
     }
 
     public func setCustomToolsDirectory(_ url: URL) {
         customToolsDirectoryPath = url.path
-        Task {
-            await refreshToolStatus(checkLatestOnline: false)
+        trackTask { model in
+            await model.refreshToolStatus(checkLatestOnline: false)
         }
     }
 
     public func resetCustomToolsDirectory() {
         customToolsDirectoryPath = ""
-        Task {
-            await refreshToolStatus(checkLatestOnline: false)
+        trackTask { model in
+            await model.refreshToolStatus(checkLatestOnline: false)
         }
     }
 
@@ -355,7 +356,9 @@ public final class AppViewModel {
         }
         if panel.runModal() == .OK {
             let urls = panel.urls
-            Task { await addURLs(urls) }
+            trackTask { model in
+                await model.addURLs(urls)
+            }
         }
     }
 
@@ -367,7 +370,9 @@ public final class AppViewModel {
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK {
             let urls = panel.urls
-            Task { await addURLs(urls) }
+            trackTask { model in
+                await model.addURLs(urls)
+            }
         }
     }
 
@@ -399,31 +404,43 @@ public final class AppViewModel {
         }
     }
 
-    public static func canonicalPath(for url: URL) -> String {
+    nonisolated public static func canonicalPath(for url: URL) -> String {
         url.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     public func addURLs(_ inputURLs: [URL]) async {
-        let discovered = Self.collectSupportedFiles(from: inputURLs)
-        guard !discovered.isEmpty else { return }
+        guard !inputURLs.isEmpty else { return }
 
-        let existingPaths = Set(files.map { Self.canonicalPath(for: $0.url) })
-        let newURLs = discovered.filter { !existingPaths.contains(Self.canonicalPath(for: $0)) }
+        activeScanCount += 1
+        updateInspectingState()
+
+        let shouldResetForNewBatch = hasCompletedExtraction
+        let existingPathsSnapshot = shouldResetForNewBatch ? Set<String>() : Set(files.map(\.canonicalPath))
+        let discovered: [(url: URL, canonicalPath: String)] = await Task.detached(priority: .userInitiated) {
+            Self.collectSupportedFilesWithCanonicalPaths(from: inputURLs)
+        }.value
+
+        activeScanCount = max(0, activeScanCount - 1)
+        updateInspectingState()
+
+        guard !Task.isCancelled else { return }
+
+        let newURLs = discovered
+            .filter { !existingPathsSnapshot.contains($0.canonicalPath) }
+            .map(\.url)
         guard !newURLs.isEmpty else { return }
 
         guard let mkvmergeURL = toolDiscovery.mkvmergeURL else {
-            alertErrorMessage = "MKVToolNix tools (mkvmerge) are not installed. Open Settings → Command-Line Tools to install them with 1 click."
+            alertErrorMessage = "MKVToolNix tools (mkvmerge) are not installed. Open Settings → Command-Line Tools to install them with MKVToolNix Installer."
             appendLog(.warning, "Skipped \(newURLs.count) file(s) because mkvmerge is not installed.")
             return
         }
 
-        isInspectingFiles = true
         pendingInspectionCount += newURLs.count
+        updateInspectingState()
         defer {
             pendingInspectionCount = max(0, pendingInspectionCount - newURLs.count)
-            if pendingInspectionCount == 0 {
-                isInspectingFiles = false
-            }
+            updateInspectingState()
         }
 
         appendLog(.command, "Inspecting \(newURLs.count) file(s) with \(mkvmergeURL.path) -J (max 4 concurrent)")
@@ -436,28 +453,49 @@ public final class AppViewModel {
             maxConcurrent: 4
         )
 
+        guard !Task.isCancelled else { return }
+
         var addedFiles: [MKVFile] = []
         var failureMessages: [String] = []
+        var logBatch: [(LogLevel, String)] = []
 
         for outcome in outcomes {
             switch outcome.result {
             case .success(let mkvFile):
                 addedFiles.append(mkvFile)
-                appendLog(
+                logBatch.append((
                     .info,
                     "Loaded \(mkvFile.fileName): \(mkvFile.tracks.count) track(s), \(mkvFile.chaptersCount) chapter(s), \(mkvFile.attachments.count) attachment(s)"
-                )
+                ))
             case .failure(let error):
                 failureMessages.append(error.localizedDescription)
-                appendLog(.error, error.localizedDescription)
+                logBatch.append((.error, error.localizedDescription))
             }
         }
 
+        if !logBatch.isEmpty {
+            appendLogs(logBatch)
+        }
+
         if !addedFiles.isEmpty {
-            var currentPaths = Set(files.map { Self.canonicalPath(for: $0.url) })
-            let uniqueAdded = addedFiles.filter { currentPaths.insert(Self.canonicalPath(for: $0.url)).inserted }
-            files.append(contentsOf: uniqueAdded)
-            sortFilesLocaleAware()
+            if hasCompletedExtraction {
+                var seenPaths: Set<String> = []
+                var replacement = addedFiles.filter { seenPaths.insert($0.canonicalPath).inserted }
+                Self.sortFilesLocaleAware(&replacement)
+                selectedFileIDs.removeAll()
+                lastSelectedFileID = nil
+                hasCompletedExtraction = false
+                files = replacement
+            } else {
+                var currentPaths = Set(files.map(\.canonicalPath))
+                let uniqueAdded = addedFiles.filter { currentPaths.insert($0.canonicalPath).inserted }
+                if !uniqueAdded.isEmpty {
+                    var updated = files
+                    updated.append(contentsOf: uniqueAdded)
+                    Self.sortFilesLocaleAware(&updated)
+                    files = updated
+                }
+            }
         }
 
         if !failureMessages.isEmpty {
@@ -465,23 +503,35 @@ public final class AppViewModel {
         }
     }
 
-    public static func collectSupportedFiles(from inputURLs: [URL]) -> [URL] {
+    nonisolated public static func collectSupportedFiles(from inputURLs: [URL]) -> [URL] {
+        collectSupportedFilesWithCanonicalPaths(from: inputURLs).map(\.url)
+    }
+
+    nonisolated public static func collectSupportedFilesWithCanonicalPaths(
+        from inputURLs: [URL]
+    ) -> [(url: URL, canonicalPath: String)] {
         let fm = FileManager.default
-        var results: [URL] = []
+        var results: [(url: URL, canonicalPath: String)] = []
         var seen: Set<String> = []
 
         func appendIfSupported(_ fileURL: URL) {
+            guard fileURL.isFileURL else { return }
             let ext = fileURL.pathExtension.lowercased()
             guard AppConstants.supportedExtensions.contains(ext) else { return }
             let standardized = fileURL.standardizedFileURL
+            guard standardized.path.hasPrefix("/") else { return }
             let canonical = canonicalPath(for: standardized)
             if seen.insert(canonical).inserted {
-                results.append(standardized)
+                results.append((standardized, canonical))
             }
         }
 
         for url in inputURLs {
+            // Reject non-file URLs (prevents relative `--flag` or `@options` injection).
+            guard url.isFileURL else { continue }
             let standardized = url.standardizedFileURL
+            guard standardized.path.hasPrefix("/") else { continue }
+
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: standardized.path, isDirectory: &isDir) else { continue }
 
@@ -503,12 +553,18 @@ public final class AppViewModel {
         }
 
         return results.sorted {
-            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
         }
     }
 
     public func sortFilesLocaleAware() {
-        files.sort { lhs, rhs in
+        var updated = files
+        Self.sortFilesLocaleAware(&updated)
+        files = updated
+    }
+
+    private static func sortFilesLocaleAware(_ list: inout [MKVFile]) {
+        list.sort { lhs, rhs in
             let nameOrder = lhs.fileName.localizedStandardCompare(rhs.fileName)
             if nameOrder != .orderedSame {
                 return nameOrder == .orderedAscending
@@ -522,12 +578,27 @@ public final class AppViewModel {
         let candidates = files.filter { $0.hasChapters && !$0.hasCuesheet }
         guard !candidates.isEmpty else { return }
 
-        Task {
+        trackTask { model in
+            var discoveredIDs: Set<UUID> = []
             for candidate in candidates {
-                let found = await inspector.probeCuesheet(at: candidate.url, mkvextractURL: mkvextractURL)
-                if found, let idx = files.firstIndex(where: { $0.id == candidate.id }) {
-                    files[idx].hasCuesheet = true
+                if Task.isCancelled { return }
+                let found = await model.inspector.probeCuesheet(at: candidate.url, mkvextractURL: mkvextractURL)
+                if found {
+                    discoveredIDs.insert(candidate.id)
                 }
+            }
+            guard !Task.isCancelled, !discoveredIDs.isEmpty else { return }
+
+            var updated = model.files
+            var changed = false
+            for idx in updated.indices where discoveredIDs.contains(updated[idx].id) {
+                if !updated[idx].hasCuesheet {
+                    updated[idx].hasCuesheet = true
+                    changed = true
+                }
+            }
+            if changed {
+                model.files = updated
             }
         }
     }
@@ -537,7 +608,12 @@ public final class AppViewModel {
     public func removeFile(id: UUID) {
         guard !isExtracting else { return }
         selectedFileIDs.remove(id)
-        files.removeAll { $0.id == id }
+        if lastSelectedFileID == id {
+            lastSelectedFileID = nil
+        }
+        var updated = files
+        updated.removeAll { $0.id == id }
+        files = updated
     }
 
     public func removeSelectedFiles() {
@@ -545,7 +621,9 @@ public final class AppViewModel {
         let idsToRemove = selectedFileIDs
         selectedFileIDs.removeAll()
         lastSelectedFileID = nil
-        files.removeAll { idsToRemove.contains($0.id) }
+        var updated = files
+        updated.removeAll { idsToRemove.contains($0.id) }
+        files = updated
     }
 
     public func selectFile(id: UUID, extendingSelection: Bool, rangeSelection: Bool) {
@@ -581,146 +659,200 @@ public final class AppViewModel {
         guard !isExtracting else { return }
         selectedFileIDs.removeAll()
         lastSelectedFileID = nil
-        files.removeAll()
+        hasCompletedExtraction = false
+        files = []
     }
 
     public func expandAll() {
-        for idx in files.indices {
-            files[idx].isExpanded = true
-            if files[idx].hasAttachments {
-                files[idx].isAttachmentsExpanded = true
+        var updated = files
+        var changed = false
+        for idx in updated.indices {
+            if !updated[idx].isExpanded {
+                updated[idx].isExpanded = true
+                changed = true
+            }
+            if updated[idx].hasAttachments && !updated[idx].isAttachmentsExpanded {
+                updated[idx].isAttachmentsExpanded = true
+                changed = true
             }
         }
+        guard changed else { return }
+        isUpdatingExpansionOnly = true
+        files = updated
+        isUpdatingExpansionOnly = false
     }
 
     public func collapseAll() {
-        for idx in files.indices {
-            files[idx].isExpanded = false
-            files[idx].isAttachmentsExpanded = false
+        var updated = files
+        var changed = false
+        for idx in updated.indices {
+            if updated[idx].isExpanded {
+                updated[idx].isExpanded = false
+                changed = true
+            }
+            if updated[idx].isAttachmentsExpanded {
+                updated[idx].isAttachmentsExpanded = false
+                changed = true
+            }
         }
+        guard changed else { return }
+        isUpdatingExpansionOnly = true
+        files = updated
+        isUpdatingExpansionOnly = false
     }
 
     public func toggleFileExpanded(id: UUID) {
         guard let idx = files.firstIndex(where: { $0.id == id }) else { return }
+        isUpdatingExpansionOnly = true
         files[idx].isExpanded.toggle()
+        isUpdatingExpansionOnly = false
     }
 
     public func toggleAttachmentsExpanded(id: UUID) {
         guard let idx = files.firstIndex(where: { $0.id == id }) else { return }
+        isUpdatingExpansionOnly = true
         files[idx].isAttachmentsExpanded.toggle()
+        isUpdatingExpansionOnly = false
     }
 
     public func setTrackSelected(fileID: UUID, trackID: Int, isSelected: Bool) {
         guard let fIdx = files.firstIndex(where: { $0.id == fileID }),
               let tIdx = files[fIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        guard files[fIdx].tracks[tIdx].isSelected != isSelected else { return }
         files[fIdx].tracks[tIdx].isSelected = isSelected
     }
 
     public func setChaptersSelected(fileID: UUID, isSelected: Bool) {
         guard let fIdx = files.firstIndex(where: { $0.id == fileID }) else { return }
+        guard files[fIdx].extractChapters != isSelected else { return }
         files[fIdx].extractChapters = isSelected
     }
 
     public func setCuesheetSelected(fileID: UUID, isSelected: Bool) {
         guard let fIdx = files.firstIndex(where: { $0.id == fileID }) else { return }
+        guard files[fIdx].extractCuesheet != isSelected else { return }
         files[fIdx].extractCuesheet = isSelected
     }
 
     public func setTagsSelected(fileID: UUID, isSelected: Bool) {
         guard let fIdx = files.firstIndex(where: { $0.id == fileID }) else { return }
+        guard files[fIdx].extractTags != isSelected else { return }
         files[fIdx].extractTags = isSelected
     }
 
     public func toggleAllAttachments(fileID: UUID) {
         guard let fIdx = files.firstIndex(where: { $0.id == fileID }) else { return }
         let target = files[fIdx].attachmentsSelectionState != .on
-        for aIdx in files[fIdx].attachments.indices {
-            files[fIdx].attachments[aIdx].isSelected = target
+        var updated = files
+        for aIdx in updated[fIdx].attachments.indices {
+            updated[fIdx].attachments[aIdx].isSelected = target
         }
+        files = updated
     }
 
     public func setAttachmentSelected(fileID: UUID, attachmentID: Int, isSelected: Bool) {
         guard let fIdx = files.firstIndex(where: { $0.id == fileID }),
               let aIdx = files[fIdx].attachments.firstIndex(where: { $0.id == attachmentID }) else { return }
+        guard files[fIdx].attachments[aIdx].isSelected != isSelected else { return }
         files[fIdx].attachments[aIdx].isSelected = isSelected
     }
 
     // MARK: - Batch Extract Live Sync
 
     public func selectionState(for key: BatchExtractKey) -> TriStateSelection {
-        var total = 0
-        var selected = 0
-
-        switch key {
-        case .track(let type, let index):
-            for file in files {
-                if let track = file.tracks.first(where: { $0.type == type && $0.typeIndex == index }) {
-                    total += 1
-                    if track.isSelected { selected += 1 }
-                }
-            }
-        case .chapters:
-            for file in files where file.hasChapters {
-                total += 1
-                if file.extractChapters { selected += 1 }
-            }
-        case .cuesheet:
-            for file in files where preferences.detectTagsAndCuesheets && file.hasCuesheet {
-                total += 1
-                if file.extractCuesheet { selected += 1 }
-            }
-        case .tags:
-            for file in files where file.hasTags {
-                total += 1
-                if file.extractTags { selected += 1 }
-            }
-        case .attachments:
-            for file in files where file.hasAttachments {
-                for attachment in file.attachments {
-                    total += 1
-                    if attachment.isSelected { selected += 1 }
-                }
-            }
+        if let cached = batchExtractItems.first(where: { $0.key == key }) {
+            return cached.selectionState
         }
-
-        if total == 0 || selected == 0 {
-            return .off
-        } else if selected == total {
-            return .on
-        } else {
-            return .mixed
-        }
+        return .off
     }
 
     public func toggleBatchItem(_ key: BatchExtractKey) {
         let targetState = selectionState(for: key) != .on
+        var updated = files
+        var changed = false
 
         switch key {
         case .track(let type, let index):
-            for fIdx in files.indices {
-                if let tIdx = files[fIdx].tracks.firstIndex(where: { $0.type == type && $0.typeIndex == index }) {
-                    files[fIdx].tracks[tIdx].isSelected = targetState
+            for fIdx in updated.indices {
+                if let tIdx = updated[fIdx].tracks.firstIndex(where: { $0.type == type && $0.typeIndex == index }) {
+                    if updated[fIdx].tracks[tIdx].isSelected != targetState {
+                        updated[fIdx].tracks[tIdx].isSelected = targetState
+                        changed = true
+                    }
                 }
             }
         case .chapters:
-            for fIdx in files.indices where files[fIdx].hasChapters {
-                files[fIdx].extractChapters = targetState
+            for fIdx in updated.indices where updated[fIdx].hasChapters {
+                if updated[fIdx].extractChapters != targetState {
+                    updated[fIdx].extractChapters = targetState
+                    changed = true
+                }
             }
         case .cuesheet:
-            for fIdx in files.indices where preferences.detectTagsAndCuesheets && files[fIdx].hasCuesheet {
-                files[fIdx].extractCuesheet = targetState
+            for fIdx in updated.indices where preferences.detectTagsAndCuesheets && updated[fIdx].hasCuesheet {
+                if updated[fIdx].extractCuesheet != targetState {
+                    updated[fIdx].extractCuesheet = targetState
+                    changed = true
+                }
             }
         case .tags:
-            for fIdx in files.indices where files[fIdx].hasTags {
-                files[fIdx].extractTags = targetState
+            for fIdx in updated.indices where updated[fIdx].hasTags {
+                if updated[fIdx].extractTags != targetState {
+                    updated[fIdx].extractTags = targetState
+                    changed = true
+                }
             }
         case .attachments:
-            for fIdx in files.indices where files[fIdx].hasAttachments {
-                for aIdx in files[fIdx].attachments.indices {
-                    files[fIdx].attachments[aIdx].isSelected = targetState
+            for fIdx in updated.indices where updated[fIdx].hasAttachments {
+                for aIdx in updated[fIdx].attachments.indices {
+                    if updated[fIdx].attachments[aIdx].isSelected != targetState {
+                        updated[fIdx].attachments[aIdx].isSelected = targetState
+                        changed = true
+                    }
                 }
             }
         }
+
+        if changed {
+            files = updated
+        }
+    }
+
+    // MARK: - On-Demand JSON Inspector & Finder Helpers
+
+    public func presentJSONInspector(forFileID id: UUID) {
+        guard let file = files.first(where: { $0.id == id }) else { return }
+        jsonInspectorFile = file
+    }
+
+    public func loadJSONForInspector(file: MKVFile) async throws -> String {
+        if !file.rawJSON.isEmpty {
+            return file.rawJSON
+        }
+        guard let mkvmergeURL = toolDiscovery.mkvmergeURL else {
+            throw MKVMergeInspectorError.processFailed(
+                file: file.fileName,
+                exitCode: -1,
+                details: "mkvmerge is not available. Configure MKVToolNix in Settings."
+            )
+        }
+        guard FileManager.default.fileExists(atPath: file.url.path) else {
+            throw MKVMergeInspectorError.processFailed(
+                file: file.fileName,
+                exitCode: -1,
+                details: "File no longer exists at \(file.url.path)."
+            )
+        }
+        return try await inspector.fetchPrettyJSON(for: file.url, mkvmergeURL: mkvmergeURL)
+    }
+
+    public func revealFileInFinder(id: UUID) {
+        guard let file = files.first(where: { $0.id == id }) else { return }
+        revealFileInFinder(file)
+    }
+
+    public func revealFileInFinder(_ file: MKVFile) {
+        NSWorkspace.shared.activateFileViewerSelecting([file.url])
     }
 
     // MARK: - Extraction Execution
@@ -729,7 +861,7 @@ public final class AppViewModel {
         let trimmedOutputDir = outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let customOutputURL: URL? = trimmedOutputDir.isEmpty
             ? nil
-            : URL(fileURLWithPath: (trimmedOutputDir as NSString).expandingTildeInPath, isDirectory: true)
+            : URL(fileURLWithPath: (trimmedOutputDir as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
 
         return files.compactMap { file in
             guard file.hasAnySelection(detectTagsAndCuesheets: preferences.detectTagsAndCuesheets) else {
@@ -758,6 +890,7 @@ public final class AppViewModel {
         guard !plans.isEmpty else { return }
 
         batchRunState = .running
+        hasCompletedExtraction = false
         isShowingProgressSheet = true
         totalFilesInBatch = plans.count
         currentFileIndex = 0
@@ -779,11 +912,22 @@ public final class AppViewModel {
                     break
                 }
 
-                model.currentFileIndex = index + 1
-                model.currentFileName = plan.sourceURL.lastPathComponent
+                let fileIndex = index + 1
+                let sourceName = plan.sourceURL.lastPathComponent
+                model.currentFileIndex = fileIndex
+                model.currentFileName = sourceName
                 model.currentFileProgress = 0
 
-                let resolved = MKVExtractRunner.resolvePlan(plan)
+                // Resolve once off MainActor to prevent main-thread stat() I/O and double-resolve TOCTOU.
+                let resolved = await Task.detached(priority: .userInitiated) {
+                    MKVExtractRunner.resolvePlan(plan)
+                }.value
+
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+
                 if resolved.hasWork {
                     let cmdPreview = MKVExtractRunner.displayCommandString(
                         mkvextractURL: mkvextractURL,
@@ -791,52 +935,52 @@ public final class AppViewModel {
                     )
                     model.appendLog(.command, cmdPreview)
                 } else {
-                    model.appendLog(.info, "All selected outputs already exist for \(plan.sourceURL.lastPathComponent); skipping.")
+                    model.appendLog(.info, "All selected outputs already exist for \(sourceName); skipping.")
                 }
 
+                let coalescer = ExtractionMessageCoalescer(
+                    expectedFileIndex: fileIndex,
+                    fileName: sourceName
+                )
+
                 do {
-                    let outcome = try await model.extractor.extract(plan: plan, mkvextractURL: mkvextractURL) { [weak model] message in
-                        Task { @MainActor in
-                            guard let model else { return }
-                            switch message {
-                            case .progress(let pct):
-                                model.currentFileProgress = Double(pct) / 100.0
-                            case .warning(let text):
-                                model.appendLog(.warning, "[\(plan.sourceURL.lastPathComponent)] \(text)")
-                            case .error(let text):
-                                model.appendLog(.error, "[\(plan.sourceURL.lastPathComponent)] \(text)")
-                            case .info(let text):
-                                model.appendLog(.info, text)
-                            }
-                        }
+                    let outcome = try await model.extractor.extract(
+                        plan: plan,
+                        resolved: resolved,
+                        mkvextractURL: mkvextractURL
+                    ) { [weak model] message in
+                        coalescer.enqueue(message, target: model)
                     }
+
+                    coalescer.flushNow(to: model)
 
                     switch outcome {
                     case .succeeded:
                         model.currentFileProgress = 1.0
-                        model.appendLog(.info, "Finished \(plan.sourceURL.lastPathComponent) successfully.")
+                        model.appendLog(.info, "Finished \(sourceName) successfully.")
                     case .succeededWithWarnings(let warnings):
                         model.currentFileProgress = 1.0
                         warningFileCount += 1
                         model.appendLog(
                             .warning,
-                            "Finished \(plan.sourceURL.lastPathComponent) with \(max(warnings.count, 1)) warning(s)."
+                            "Finished \(sourceName) with \(max(warnings.count, 1)) warning(s)."
                         )
                     case .failed(let exitCode, let errors):
                         failedFileCount += 1
                         let detail = errors.isEmpty ? "exit code \(exitCode)" : errors.joined(separator: "; ")
-                        model.appendLog(.error, "Failed \(plan.sourceURL.lastPathComponent): \(detail)")
+                        model.appendLog(.error, "Failed \(sourceName): \(detail)")
                     case .cancelled:
                         wasCancelled = true
-                        model.appendLog(.warning, "Cancelled while processing \(plan.sourceURL.lastPathComponent).")
+                        model.appendLog(.warning, "Cancelled while processing \(sourceName).")
                     }
                 } catch {
+                    coalescer.flushNow(to: model)
                     if Task.isCancelled {
                         wasCancelled = true
                         model.appendLog(.warning, "Cancelled extraction.")
                     } else {
                         failedFileCount += 1
-                        model.appendLog(.error, "Error extracting \(plan.sourceURL.lastPathComponent): \(error.localizedDescription)")
+                        model.appendLog(.error, "Error extracting \(sourceName): \(error.localizedDescription)")
                     }
                 }
 
@@ -849,11 +993,17 @@ public final class AppViewModel {
                 model.batchRunState = .failed(failedFileCount)
             } else if warningFileCount > 0 {
                 model.batchRunState = .completedWithWarnings(warningFileCount)
+                model.hasCompletedExtraction = true
             } else {
                 model.batchRunState = .completed
+                model.hasCompletedExtraction = true
             }
             model.activeExtractionTask = nil
         }
+    }
+
+    internal func waitForActiveExtraction() async {
+        await activeExtractionTask?.value
     }
 
     public func cancelExtraction() {
@@ -879,14 +1029,28 @@ public final class AppViewModel {
         }
     }
 
-    public func revealFileInFinder(_ file: MKVFile) {
-        NSWorkspace.shared.activateFileViewerSelecting([file.url])
+    public func appendLog(_ level: LogLevel, _ message: String) {
+        appendLogs([(level, message)])
     }
 
-    public func appendLog(_ level: LogLevel, _ message: String) {
-        logs.append(LogEntry(level: level, message: message))
-        if logs.count > 2000 {
-            logs.removeFirst(logs.count - 2000)
+    public func appendLogs(_ entries: [(LogLevel, String)]) {
+        guard !entries.isEmpty else { return }
+        let now = Date()
+        var newEntries: [LogEntry] = []
+        newEntries.reserveCapacity(entries.count)
+        for (level, rawMessage) in entries {
+            let safeMessage: String
+            if rawMessage.count > Self.maxLogMessageLength {
+                safeMessage = String(rawMessage.prefix(Self.maxLogMessageLength)) + "… [truncated]"
+            } else {
+                safeMessage = rawMessage
+            }
+            newEntries.append(LogEntry(timestamp: now, level: level, message: safeMessage))
+        }
+
+        logs.append(contentsOf: newEntries)
+        if logs.count > Self.maxLogEntriesTrimThreshold {
+            logs.removeFirst(logs.count - Self.maxLogEntriesTarget)
         }
     }
 
@@ -894,7 +1058,262 @@ public final class AppViewModel {
         logs.removeAll()
     }
 
-    // MARK: - Persistence Helpers
+    // MARK: - Derived State Computation
+
+    private func handleFilesDidChange(oldCount: Int) {
+        filesMutationCount += 1
+        if files.isEmpty {
+            hasCompletedExtraction = false
+        }
+        if !selectedFileIDs.isEmpty && files.count != oldCount {
+            let validIDs = Set(files.map(\.id))
+            let pruned = selectedFileIDs.intersection(validIDs)
+            if pruned != selectedFileIDs {
+                selectedFileIDs = pruned
+            }
+        }
+        rebuildDerivedState(recomputeBatch: !isUpdatingExpansionOnly)
+        if !isUpdatingExpansionOnly {
+            syncMenuState()
+        }
+    }
+
+    private func rebuildDerivedState(recomputeBatch: Bool) {
+        let detectCuesheet = preferences.detectTagsAndCuesheets
+        visibleFilesListRows = Self.buildVisibleRows(files: files, detectTagsAndCuesheets: detectCuesheet)
+
+        guard recomputeBatch else { return }
+        let summary = Self.computeBatchSummary(files: files, detectTagsAndCuesheets: detectCuesheet)
+        if summary.items != batchExtractItems {
+            batchExtractItems = summary.items
+        }
+        if summary.hasAnyChecked != hasAnyCheckedItem {
+            hasAnyCheckedItem = summary.hasAnyChecked
+        }
+    }
+
+    private static func buildVisibleRows(
+        files: [MKVFile],
+        detectTagsAndCuesheets: Bool
+    ) -> [FilesListRow] {
+        var rows: [FilesListRow] = []
+        rows.reserveCapacity(files.count * 4)
+
+        for (fileIndex, file) in files.enumerated() {
+            rows.append(.fileHeader(
+                fileID: file.id,
+                fileName: file.fileName,
+                isExpanded: file.isExpanded,
+                isFirst: fileIndex == 0
+            ))
+
+            guard file.isExpanded else { continue }
+
+            for track in file.tracks {
+                rows.append(.track(
+                    fileID: file.id,
+                    trackID: track.id,
+                    title: track.inviskaRowTitle,
+                    isDefault: track.isDefault,
+                    isForced: track.isForced,
+                    isSelected: track.isSelected
+                ))
+            }
+
+            if file.hasChapters {
+                rows.append(.chapters(
+                    fileID: file.id,
+                    chaptersCount: file.chaptersCount,
+                    isSelected: file.extractChapters
+                ))
+            }
+
+            if detectTagsAndCuesheets && file.hasCuesheet {
+                rows.append(.cuesheet(
+                    fileID: file.id,
+                    isSelected: file.extractCuesheet
+                ))
+            }
+
+            if file.hasTags {
+                rows.append(.tags(
+                    fileID: file.id,
+                    isSelected: file.extractTags
+                ))
+            }
+
+            if file.hasAttachments {
+                rows.append(.attachmentsHeader(
+                    fileID: file.id,
+                    count: file.attachments.count,
+                    isExpanded: file.isAttachmentsExpanded,
+                    selectionState: file.attachmentsSelectionState
+                ))
+
+                if file.isAttachmentsExpanded {
+                    for attachment in file.attachments {
+                        rows.append(.attachment(
+                            fileID: file.id,
+                            attachmentID: attachment.id,
+                            fileName: attachment.fileName,
+                            formattedSize: attachment.formattedSize,
+                            isSelected: attachment.isSelected
+                        ))
+                    }
+                }
+            }
+        }
+
+        return rows
+    }
+
+    /// Computes `batchExtractItems` and `hasAnyCheckedItem` in a single linear pass over all files.
+    private static func computeBatchSummary(
+        files: [MKVFile],
+        detectTagsAndCuesheets: Bool
+    ) -> (items: [BatchExtractItem], hasAnyChecked: Bool) {
+        guard !files.isEmpty else { return ([], false) }
+
+        struct TrackSlot: Hashable {
+            let type: MKVTrackType
+            let index: Int
+        }
+
+        var trackTotals: [TrackSlot: Int] = [:]
+        var trackSelected: [TrackSlot: Int] = [:]
+        var maxTrackIndex: [MKVTrackType: Int] = [:]
+
+        var chaptersTotal = 0
+        var chaptersSelected = 0
+        var cuesheetTotal = 0
+        var cuesheetSelected = 0
+        var tagsTotal = 0
+        var tagsSelected = 0
+        var attachmentsTotal = 0
+        var attachmentsSelected = 0
+        var anyTrackChecked = false
+
+        for file in files {
+            var seenSlotsInFile: Set<TrackSlot> = []
+            for track in file.tracks {
+                if track.isSelected {
+                    anyTrackChecked = true
+                }
+                guard track.type == .video || track.type == .audio || track.type == .subtitles else {
+                    continue
+                }
+                let slot = TrackSlot(type: track.type, index: track.typeIndex)
+                if seenSlotsInFile.insert(slot).inserted {
+                    trackTotals[slot, default: 0] += 1
+                    if track.isSelected {
+                        trackSelected[slot, default: 0] += 1
+                    }
+                    if track.typeIndex > (maxTrackIndex[track.type] ?? 0) {
+                        maxTrackIndex[track.type] = track.typeIndex
+                    }
+                }
+            }
+
+            if file.hasChapters {
+                chaptersTotal += 1
+                if file.extractChapters { chaptersSelected += 1 }
+            }
+
+            if detectTagsAndCuesheets && file.hasCuesheet {
+                cuesheetTotal += 1
+                if file.extractCuesheet { cuesheetSelected += 1 }
+            }
+
+            if file.hasTags {
+                tagsTotal += 1
+                if file.extractTags { tagsSelected += 1 }
+            }
+
+            if file.hasAttachments {
+                for attachment in file.attachments {
+                    attachmentsTotal += 1
+                    if attachment.isSelected { attachmentsSelected += 1 }
+                }
+            }
+        }
+
+        func triState(selected: Int, total: Int) -> TriStateSelection {
+            if total == 0 || selected == 0 { return .off }
+            if selected == total { return .on }
+            return .mixed
+        }
+
+        var items: [BatchExtractItem] = []
+        let trackOrder: [MKVTrackType] = [.video, .audio, .subtitles]
+        for trackType in trackOrder {
+            if let maxCount = maxTrackIndex[trackType], maxCount > 0 {
+                for index in 1...maxCount {
+                    let slot = TrackSlot(type: trackType, index: index)
+                    let total = trackTotals[slot] ?? 0
+                    let selected = trackSelected[slot] ?? 0
+                    items.append(BatchExtractItem(
+                        key: .track(type: trackType, index: index),
+                        selectionState: triState(selected: selected, total: total)
+                    ))
+                }
+            }
+        }
+
+        if chaptersTotal > 0 {
+            items.append(BatchExtractItem(
+                key: .chapters,
+                selectionState: triState(selected: chaptersSelected, total: chaptersTotal)
+            ))
+        }
+
+        if detectTagsAndCuesheets && cuesheetTotal > 0 {
+            items.append(BatchExtractItem(
+                key: .cuesheet,
+                selectionState: triState(selected: cuesheetSelected, total: cuesheetTotal)
+            ))
+        }
+
+        if tagsTotal > 0 {
+            items.append(BatchExtractItem(
+                key: .tags,
+                selectionState: triState(selected: tagsSelected, total: tagsTotal)
+            ))
+        }
+
+        if attachmentsTotal > 0 {
+            items.append(BatchExtractItem(
+                key: .attachments,
+                selectionState: triState(selected: attachmentsSelected, total: attachmentsTotal)
+            ))
+        }
+
+        let hasAny = anyTrackChecked
+            || chaptersSelected > 0
+            || (detectTagsAndCuesheets && cuesheetSelected > 0)
+            || tagsSelected > 0
+            || attachmentsSelected > 0
+
+        return (items, hasAny)
+    }
+
+    // MARK: - Task Tracking & Persistence Helpers
+
+    private func trackTask(_ operation: @escaping @MainActor (AppViewModel) async -> Void) {
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            guard let model = self else { return }
+            defer { model.activeAuxiliaryTasks.removeValue(forKey: taskID) }
+            await operation(model)
+        }
+        activeAuxiliaryTasks[taskID] = task
+    }
+
+    private func updateInspectingState() {
+        let inspecting = activeScanCount > 0 || pendingInspectionCount > 0
+        if isInspectingFiles != inspecting {
+            isInspectingFiles = inspecting
+        }
+    }
 
     private func syncMenuState() {
         menuState.update(
@@ -922,9 +1341,9 @@ public final class AppViewModel {
         let detectTags = defaults.object(forKey: DefaultsKey.detectTagsAndCuesheets) as? Bool ?? false
         let chapterRaw = defaults.string(forKey: DefaultsKey.chapterFormat) ?? ChapterFormat.xml.rawValue
         let chapterFormat = ChapterFormat(rawValue: chapterRaw) ?? .xml
-        let toFonts = defaults.object(forKey: DefaultsKey.extractAttachmentsToFontsFolder) as? Bool ?? false
-        let existingRaw = defaults.string(forKey: DefaultsKey.existingFileBehavior) ?? ExistingFileBehavior.overwrite.rawValue
-        let existingBehavior = ExistingFileBehavior(rawValue: existingRaw) ?? .overwrite
+        let toFonts = defaults.object(forKey: DefaultsKey.extractAttachmentsToFontsFolder) as? Bool ?? true
+        let existingRaw = defaults.string(forKey: DefaultsKey.existingFileBehavior) ?? ExistingFileBehavior.autoRename.rawValue
+        let existingBehavior = ExistingFileBehavior(rawValue: existingRaw) ?? .autoRename
         let langRaw = defaults.string(forKey: DefaultsKey.languageCodeFormat) ?? LanguageCodeFormat.iso639_2.rawValue
         let langFormat = LanguageCodeFormat(rawValue: langRaw) ?? .iso639_2
         let includeTrackName = defaults.object(forKey: DefaultsKey.includeTrackNameInFilenames) as? Bool ?? false
@@ -939,5 +1358,103 @@ public final class AppViewModel {
             languageCodeFormat: langFormat,
             includeTrackNameInFilenames: includeTrackName
         )
+    }
+}
+
+// MARK: - Bounded Extraction Progress & Log Coalescer
+
+/// Coalesces rapid `mkvextract --gui-mode` output lines (~50 ms batches) to prevent
+/// MainActor Task flooding and guards against out-of-order progress ticks across file boundaries.
+private final class ExtractionMessageCoalescer: Sendable {
+    private static let maxBufferedLogsPerFlush = 250
+
+    private let expectedFileIndex: Int
+    private let fileName: String
+    private let state = OSAllocatedUnfairLock(initialState: BufferState())
+
+    private struct BufferState: Sendable {
+        var latestProgress: Int?
+        var pendingLogs: [(LogLevel, String)] = []
+        var droppedLogs: Int = 0
+        var flushScheduled = false
+        var finished = false
+    }
+
+    init(expectedFileIndex: Int, fileName: String) {
+        self.expectedFileIndex = expectedFileIndex
+        self.fileName = fileName
+    }
+
+    func enqueue(_ message: MKVExtractGUIMessage, target model: AppViewModel?) {
+        let shouldSchedule: Bool = state.withLock { s in
+            guard !s.finished else { return false }
+            switch message {
+            case .progress(let pct):
+                s.latestProgress = pct
+            case .warning(let text):
+                appendLocked(&s, level: .warning, text: "[\(fileName)] \(text)")
+            case .error(let text):
+                appendLocked(&s, level: .error, text: "[\(fileName)] \(text)")
+            case .info(let text):
+                appendLocked(&s, level: .info, text: text)
+            }
+
+            if s.flushScheduled {
+                return false
+            }
+            s.flushScheduled = true
+            return true
+        }
+
+        if shouldSchedule {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self, weak model] in
+                guard let self else { return }
+                Task { @MainActor in
+                    guard let model else { return }
+                    self.flushBatch(to: model, markFinished: false)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func flushNow(to model: AppViewModel) {
+        flushBatch(to: model, markFinished: true)
+    }
+
+    @MainActor
+    private func flushBatch(to model: AppViewModel, markFinished: Bool) {
+        let batch: (progress: Int?, logs: [(LogLevel, String)]) = state.withLock { s in
+            let progress = s.latestProgress
+            var logs = s.pendingLogs
+            if s.droppedLogs > 0 {
+                logs.append((.info, "[\(fileName)] (+ \(s.droppedLogs) high-rate output line(s) omitted)"))
+            }
+            s.latestProgress = nil
+            s.pendingLogs.removeAll(keepingCapacity: !markFinished)
+            s.droppedLogs = 0
+            s.flushScheduled = false
+            if markFinished {
+                s.finished = true
+            }
+            return (progress, logs)
+        }
+
+        guard model.currentFileIndex == expectedFileIndex else { return }
+
+        if let pct = batch.progress, model.isExtracting {
+            model.currentFileProgress = Double(pct) / 100.0
+        }
+        if !batch.logs.isEmpty {
+            model.appendLogs(batch.logs)
+        }
+    }
+
+    private func appendLocked(_ s: inout BufferState, level: LogLevel, text: String) {
+        if s.pendingLogs.count < Self.maxBufferedLogsPerFlush {
+            s.pendingLogs.append((level, text))
+        } else {
+            s.droppedLogs += 1
+        }
     }
 }

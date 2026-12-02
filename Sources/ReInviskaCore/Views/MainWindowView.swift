@@ -38,7 +38,9 @@ public struct MainWindowView: View {
                 .interactiveDismissDisabled(model.isExtracting)
         }
         .sheet(item: $model.jsonInspectorFile) { file in
-            JSONInspectorSheet(file: file)
+            JSONInspectorSheet(file: file) {
+                try await model.loadJSONForInspector(file: file)
+            }
         }
         .sheet(isPresented: $model.isShowingLogSheet) {
             ExtractionLogView(model: model)
@@ -66,7 +68,7 @@ public struct MainWindowView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("MKVToolNix command-line tools are required")
                     .font(.subheadline.weight(.semibold))
-                Text("mkvmerge or mkvextract was not found. Install the official tools with 1 click in Settings.")
+                Text("mkvmerge or mkvextract was not found. Install them with MKVToolNix Installer in Settings.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

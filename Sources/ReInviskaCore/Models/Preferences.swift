@@ -88,8 +88,8 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         rememberOutputDirectory: Bool = true,
         detectTagsAndCuesheets: Bool = false,
         chapterFormat: ChapterFormat = .xml,
-        extractAttachmentsToFontsFolder: Bool = false,
-        existingFileBehavior: ExistingFileBehavior = .overwrite,
+        extractAttachmentsToFontsFolder: Bool = true,
+        existingFileBehavior: ExistingFileBehavior = .autoRename,
         languageCodeFormat: LanguageCodeFormat = .iso639_2,
         includeTrackNameInFilenames: Bool = false
     ) {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum MKVTrackType: String, Codable, Sendable, CaseIterable, Hashable {
     case video
@@ -113,6 +114,7 @@ public struct MKVAttachment: Identifiable, Equatable, Hashable, Sendable {
     public let fileName: String
     public let contentType: String?
     public let size: Int64?
+    public let formattedSize: String?
     public let description: String?
     public var isSelected: Bool
 
@@ -128,8 +130,34 @@ public struct MKVAttachment: Identifiable, Equatable, Hashable, Sendable {
         self.fileName = fileName
         self.contentType = contentType
         self.size = size
+        self.formattedSize = Self.formatByteSize(size)
         self.description = description
         self.isSelected = isSelected
+    }
+
+    /// Formats attachment byte counts once at model creation using a single shared locked formatter,
+    /// avoiding repeated `ByteCountFormatter` work inside SwiftUI view body passes.
+    private static func formatByteSize(_ size: Int64?) -> String? {
+        guard let size, size > 0 else { return nil }
+        return SharedByteFormatter.format(size)
+    }
+}
+
+private enum SharedByteFormatter {
+    // ByteCountFormatter is not Sendable in Foundation; all access is serialized through OSAllocatedUnfairLock.
+    private final class Box: @unchecked Sendable {
+        let formatter: ByteCountFormatter
+        init() {
+            let f = ByteCountFormatter()
+            f.countStyle = .file
+            self.formatter = f
+        }
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: Box())
+
+    static func format(_ byteCount: Int64) -> String {
+        lock.withLock { $0.formatter.string(fromByteCount: byteCount) }
     }
 }
 
@@ -142,6 +170,7 @@ public enum TriStateSelection: Equatable, Sendable {
 public struct MKVFile: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let url: URL
+    public let canonicalPath: String
     public var tracks: [MKVTrack]
     public var chaptersCount: Int
     public var hasTags: Bool
@@ -161,6 +190,7 @@ public struct MKVFile: Identifiable, Equatable, Sendable {
     public init(
         id: UUID = UUID(),
         url: URL,
+        canonicalPath: String? = nil,
         tracks: [MKVTrack] = [],
         chaptersCount: Int = 0,
         hasTags: Bool = false,
@@ -175,6 +205,7 @@ public struct MKVFile: Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.url = url
+        self.canonicalPath = canonicalPath ?? url.standardizedFileURL.path
         self.tracks = tracks
         self.chaptersCount = chaptersCount
         self.hasTags = hasTags

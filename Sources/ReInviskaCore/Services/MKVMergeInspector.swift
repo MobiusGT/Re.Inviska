@@ -4,6 +4,7 @@ public enum MKVMergeInspectorError: LocalizedError, Sendable {
     case processFailed(file: String, exitCode: Int32, details: String)
     case containerNotRecognized(file: String)
     case decodingFailed(file: String, message: String)
+    case invalidFileURL(String)
 
     public var errorDescription: String? {
         switch self {
@@ -16,6 +17,8 @@ public enum MKVMergeInspectorError: LocalizedError, Sendable {
             return "\(file) is not a recognized Matroska/WebM container."
         case .decodingFailed(let file, let message):
             return "Could not decode mkvmerge JSON for \(file): \(message)"
+        case .invalidFileURL(let description):
+            return "Rejected non-local or invalid file path: \(description)"
         }
     }
 }
@@ -31,14 +34,32 @@ public struct MKVMergeInspectionOutcome: Sendable {
 }
 
 public struct MKVMergeInspector: Sendable {
+    public static let maxInspectionOutputBytes: Int = 32 * 1024 * 1024
+
     public init() {}
 
+    /// Validates that `url` is a local `file://` URL and normalizes its path to a canonical
+    /// absolute path beginning with `/` (preventing leading `-` flag or `@` option-file injection).
+    public static func normalizedLocalPath(for url: URL) throws -> String {
+        guard url.isFileURL else {
+            throw MKVMergeInspectorError.invalidFileURL(url.absoluteString)
+        }
+        let normalized = URL(fileURLWithPath: url.path).standardizedFileURL.path
+        guard normalized.hasPrefix("/"), !normalized.hasPrefix("-"), !normalized.hasPrefix("@") else {
+            throw MKVMergeInspectorError.invalidFileURL(url.absoluteString)
+        }
+        return normalized
+    }
+
     /// Pure JSON decoder for `mkvmerge -J` output.
+    /// Pass `includeRawJSON: false` during batch inspection to avoid retaining multi-MB pretty JSON strings in memory.
     public static func decodeJSON(
         _ data: Data,
         fileURL: URL,
         autoExpand: Bool = true,
-        hasCuesheet: Bool = false
+        hasCuesheet: Bool = false,
+        includeRawJSON: Bool = true,
+        canonicalPath: String? = nil
     ) throws -> MKVFile {
         let dto: RawMKVMergeOutput
         do {
@@ -102,10 +123,11 @@ public struct MKVMergeInspector: Sendable {
             )
         }
 
-        let prettyJSON = Self.prettyPrintedJSON(from: data)
+        let prettyJSON = includeRawJSON ? Self.prettyPrintedJSON(from: data) : ""
 
         return MKVFile(
             url: fileURL,
+            canonicalPath: canonicalPath,
             tracks: tracks,
             chaptersCount: chaptersCount,
             hasTags: hasTags,
@@ -118,15 +140,20 @@ public struct MKVMergeInspector: Sendable {
     }
 
     /// Inspects a single MKV/WebM file using `mkvmerge -J <path>` (direct argv, never a shell).
+    /// Avoids retaining pretty-printed JSON in memory; JSON is fetched on demand in `JSONInspectorSheet`.
     public func inspectFile(
         at fileURL: URL,
         mkvmergeURL: URL,
         mkvextractURL: URL?,
         preferences: ExtractionPreferences
     ) async throws -> MKVFile {
+        let normalizedPath = try Self.normalizedLocalPath(for: fileURL)
+        let canonical = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+
         let execution = try await ProcessRunner.runAndCapture(
             executableURL: mkvmergeURL,
-            arguments: ["-J", fileURL.path]
+            arguments: ["-J", normalizedPath],
+            maxCaptureBytes: Self.maxInspectionOutputBytes
         )
 
         if execution.exitCode != 0 && execution.stdout.isEmpty {
@@ -142,7 +169,9 @@ public struct MKVMergeInspector: Sendable {
             execution.stdout,
             fileURL: fileURL,
             autoExpand: preferences.autoExpandFiles,
-            hasCuesheet: false
+            hasCuesheet: false,
+            includeRawJSON: false,
+            canonicalPath: canonical
         )
 
         if preferences.detectTagsAndCuesheets, file.hasChapters, let mkvextractURL {
@@ -150,6 +179,34 @@ public struct MKVMergeInspector: Sendable {
         }
 
         return file
+    }
+
+    /// Fetches pretty-printed `mkvmerge -J` JSON on demand when the user opens "Show mkvmerge JSON".
+    public func fetchPrettyJSON(
+        for fileURL: URL,
+        mkvmergeURL: URL
+    ) async throws -> String {
+        let normalizedPath = try Self.normalizedLocalPath(for: fileURL)
+        let execution = try await ProcessRunner.runAndCapture(
+            executableURL: mkvmergeURL,
+            arguments: ["-J", normalizedPath],
+            maxCaptureBytes: Self.maxInspectionOutputBytes
+        )
+
+        if execution.exitCode != 0 && execution.stdout.isEmpty {
+            let errText = execution.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw MKVMergeInspectorError.processFailed(
+                file: fileURL.lastPathComponent,
+                exitCode: execution.exitCode,
+                details: errText
+            )
+        }
+
+        if execution.stdoutTruncated {
+            return String(decoding: execution.stdout, as: UTF8.self) + "\n\n// Output truncated at 32 MB."
+        }
+
+        return Self.prettyPrintedJSON(from: execution.stdout)
     }
 
     /// Inspects multiple files with bounded concurrency (default max 4 concurrent `mkvmerge -J` processes).
@@ -188,6 +245,9 @@ public struct MKVMergeInspector: Sendable {
 
             while let outcome = await group.next() {
                 outcomes.append(outcome)
+                if Task.isCancelled {
+                    break
+                }
                 if let nextURL = iterator.next() {
                     group.addTask {
                         do {
@@ -211,6 +271,10 @@ public struct MKVMergeInspector: Sendable {
 
     /// Probes whether `mkvextract <file> cuesheet` succeeds and writes a non-empty cue sheet.
     public func probeCuesheet(at fileURL: URL, mkvextractURL: URL) async -> Bool {
+        guard let normalizedPath = try? Self.normalizedLocalPath(for: fileURL) else {
+            return false
+        }
+
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("reinviska-cuesheet-\(UUID().uuidString).cue")
         defer { try? FileManager.default.removeItem(at: tempURL) }
@@ -218,7 +282,8 @@ public struct MKVMergeInspector: Sendable {
         do {
             let result = try await ProcessRunner.runAndCapture(
                 executableURL: mkvextractURL,
-                arguments: [fileURL.path, "cuesheet", tempURL.path]
+                arguments: [normalizedPath, "cuesheet", tempURL.standardizedFileURL.path],
+                maxCaptureBytes: 1 * 1024 * 1024
             )
             guard result.exitCode == 0 else { return false }
             let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)

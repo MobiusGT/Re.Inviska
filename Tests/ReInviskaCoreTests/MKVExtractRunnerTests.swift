@@ -3,7 +3,7 @@ import os
 import ReInviskaCore
 import Testing
 
-@Suite("MKVExtractRunner")
+@Suite("MKVExtractRunner", .serialized)
 struct MKVExtractRunnerTests {
     @Test("Builds single multi-mode mkvextract CLI arguments cleanly")
     func multiModeArgumentAssembly() {
@@ -234,6 +234,10 @@ struct MKVExtractRunnerTests {
         #expect(inspected.chaptersCount == 1)
         #expect(inspected.hasTags == true)
         #expect(inspected.attachments.count == 1)
+        // Batch inspection must NOT retain eager rawJSON in memory; fetchPrettyJSON loads it on demand.
+        #expect(inspected.rawJSON.isEmpty)
+        let onDemandJSON = try await inspector.fetchPrettyJSON(for: mkvURL, mkvmergeURL: mkvmergeURL)
+        #expect(onDemandJSON.contains("\"TestFont.ttf\""))
 
         var selectedTrack = inspected.tracks[0]
         selectedTrack.isSelected = true
@@ -369,6 +373,169 @@ struct MKVExtractRunnerTests {
         #expect(renamed.arguments.contains("3:/Out/Episode1_track3.eng (1).srt"))
         #expect(renamed.arguments.contains("1:/Out/Fonts/Roboto (1).ttf"))
         #expect(renamed.arguments.contains("2:/Out/Fonts/Roboto (2).ttf"))
+    }
+
+    @Test("Rejects non-file leading '-' and '@' URLs while normalizing valid local paths")
+    func leadingDashAndAtPathHandling() {
+        let track = MKVTrack(
+            id: 0,
+            type: .subtitles,
+            typeIndex: 1,
+            codec: "SRT",
+            codecID: "S_TEXT/UTF8",
+            language: "eng",
+            isSelected: true
+        )
+        let negativeTrack = MKVTrack(
+            id: -1,
+            type: .audio,
+            typeIndex: 1,
+            codec: "Opus",
+            codecID: "A_OPUS",
+            isSelected: true
+        )
+        let negativeAttachment = MKVAttachment(id: -2, fileName: "bad.ttf", isSelected: true)
+
+        // 1. Relative non-file URLs starting with '-' or '@' are rejected everywhere
+        let dashNonFile = URL(string: "--redirect-output=/tmp/evil.mkv")!
+        let atNonFile = URL(string: "@options.mkv")!
+        #expect(!dashNonFile.isFileURL)
+        #expect(!atNonFile.isFileURL)
+
+        for badURL in [dashNonFile, atNonFile] {
+            let plan = ExtractionPlan(
+                sourceURL: badURL,
+                outputDirectory: URL(fileURLWithPath: "/Out", isDirectory: true),
+                selectedTracks: [track],
+                extractTimecodes: false,
+                extractCues: false,
+                extractChapters: true,
+                extractTags: false,
+                extractCuesheet: false,
+                selectedAttachments: [],
+                preferences: ExtractionPreferences()
+            )
+            let resolved = MKVExtractRunner.resolvePlan(plan)
+            #expect(resolved.hasWork == false)
+            #expect(resolved.arguments.isEmpty)
+
+            #expect(throws: MKVMergeInspectorError.self) {
+                _ = try MKVMergeInspector.normalizedLocalPath(for: badURL)
+            }
+            #expect(FilesListView.validatedDroppedFileURL(from: badURL) == nil)
+            #expect(FilesListView.validatedDroppedFileURL(from: badURL.absoluteString) == nil)
+        }
+
+        #expect(AppViewModel.collectSupportedFiles(from: [dashNonFile, atNonFile]).isEmpty)
+
+        // 2. Legitimate local files whose basenames start with '-' or '@' normalize to leading '/' paths
+        let localDash = URL(fileURLWithPath: "/Movies/-dash-movie.mkv")
+        let localAt = URL(fileURLWithPath: "/Movies/@at-movie.mkv")
+        #expect((try? MKVMergeInspector.normalizedLocalPath(for: localDash)) == "/Movies/-dash-movie.mkv")
+        #expect((try? MKVMergeInspector.normalizedLocalPath(for: localAt)) == "/Movies/@at-movie.mkv")
+        #expect(FilesListView.validatedDroppedFileURL(from: localDash)?.path == "/Movies/-dash-movie.mkv")
+        #expect(FilesListView.validatedDroppedFileURL(from: localAt.path)?.path == "/Movies/@at-movie.mkv")
+
+        // 3. Negative track & attachment IDs are filtered out while valid tracks resolve normally
+        let planWithNegativeIDs = ExtractionPlan(
+            sourceURL: localDash,
+            outputDirectory: URL(fileURLWithPath: "/Out", isDirectory: true),
+            selectedTracks: [negativeTrack, track],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: false,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [negativeAttachment],
+            preferences: ExtractionPreferences()
+        )
+        let resolvedSafe = MKVExtractRunner.resolvePlan(planWithNegativeIDs)
+        #expect(resolvedSafe.arguments.first == "/Movies/-dash-movie.mkv")
+        #expect(resolvedSafe.arguments.contains("0:/Out/-dash-movie_track0.eng.srt"))
+        #expect(!resolvedSafe.arguments.contains(where: { $0.hasPrefix("-1:") || $0.hasPrefix("-2:") }))
+        #expect(!resolvedSafe.arguments.contains("attachments"))
+    }
+
+    @Test("ProcessRunner handles pre-cancellation, SIGKILL escalation, grandchild FD timeout, and buffer caps")
+    func processRunnerCancellationCleanupAndCaps() async throws {
+        // 1. Pre-cancelled task does not launch executable
+        let markerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reinviska-pre-cancel-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: markerURL) }
+
+        let preCancelled = Task {
+            try? await Task.sleep(for: .milliseconds(30))
+            return try await ProcessRunner.runAndCapture(
+                executableURL: URL(fileURLWithPath: "/usr/bin/touch"),
+                arguments: [markerURL.path]
+            )
+        }
+        preCancelled.cancel()
+        let preCancelResult = try await preCancelled.value
+        #expect(preCancelResult.wasCancelled == true)
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+
+        // 2. SIGTERM -> SIGKILL escalation kills a process ignoring SIGTERM
+        let stubIgnoreTerm = Task {
+            try await ProcessRunner.runStreaming(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "trap '' TERM; while true; do sleep 1; done"],
+                terminationGracePeriod: 0.15,
+                eofDrainTimeout: 0.2
+            ) { _ in }
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        stubIgnoreTerm.cancel()
+        let killedResult = try await stubIgnoreTerm.value
+        #expect(killedResult.wasCancelled == true)
+
+        // 3. Grandchild inheriting stdout FD does not cause permanent hang past eofDrainTimeout
+        let grandchildRes = try await ProcessRunner.runAndCapture(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "echo parent-done; (sleep 5) & exit 0"],
+            eofDrainTimeout: 0.25
+        )
+        #expect(grandchildRes.exitCode == 0)
+        #expect(grandchildRes.stdoutString.contains("parent-done"))
+
+        // 4. maxCaptureBytes caps stdout retention cleanly
+        let cappedRes = try await ProcessRunner.runAndCapture(
+            executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", "print('A' * 10000)"],
+            maxCaptureBytes: 256
+        )
+        #expect(cappedRes.exitCode == 0)
+        #expect(cappedRes.stdout.count == 256)
+        #expect(cappedRes.stdoutTruncated == true)
+
+        // 5. maxLineBytes caps single-line streaming memory on non-newline output
+        let streamedLines = LockedLines()
+        let streamRes = try await ProcessRunner.runStreaming(
+            executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", "import sys; sys.stdout.write('B' * 5000 + '\\nok\\n')"],
+            maxLineBytes: 256
+        ) { line in
+            streamedLines.append(line)
+        }
+        #expect(streamRes.exitCode == 0)
+        let captured = streamedLines.snapshot()
+        #expect(captured.count == 2)
+        #expect(captured[0].contains("[truncated]"))
+        #expect(captured[1] == "ok")
+
+        // 6. terminateAllActiveProcesses cleans up active child processes
+        let sleeperTask = Task {
+            try await ProcessRunner.runAndCapture(
+                executableURL: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["20"]
+            )
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(ProcessRunner.activeProcessCount >= 1)
+        ProcessRunner.terminateAllActiveProcesses(gracePeriod: 0.2)
+        let sleeperRes = try await sleeperTask.value
+        #expect(sleeperRes.exitCode != 0)
+        #expect(ProcessRunner.activeProcessCount == 0)
     }
 }
 

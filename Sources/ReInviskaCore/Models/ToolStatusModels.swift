@@ -2,7 +2,7 @@ import Foundation
 
 public enum ToolSource: String, Equatable, Sendable {
     case customDirectory = "Custom Directory"
-    case appManaged = "App-Managed (Official)"
+    case appManaged = "App-Managed"
     case homebrew = "Homebrew (Apple Silicon)"
     case applicationsFolder = "Applications Folder"
     case macPorts = "MacPorts"
@@ -97,7 +97,7 @@ public struct InstallerProgress: Equatable, Sendable {
         case .idle:
             return ""
         case .checkingRelease:
-            return "Checking latest official MKVToolNix release…"
+            return "Checking latest MKVToolNix release…"
         case .resolvingDownload:
             return "Finding Apple Silicon DMG download…"
         case .downloading(let written, let total):

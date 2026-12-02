@@ -4,11 +4,13 @@
 
 <h1 align="center">Re:Inviska</h1>
 
-[![macOS 26+](https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white)](https://github.com/MobiusGT/Re.Inviska/releases/latest)
-[![Apple Silicon](https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-5E9A8E)](https://github.com/MobiusGT/Re.Inviska/releases/latest)
-[![Swift 6](https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white)](https://swift.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/github/v/release/MobiusGT/Re.Inviska?label=Release)](https://github.com/MobiusGT/Re.Inviska/releases/latest)
+<p align="center">
+  <a href="https://github.com/MobiusGT/Re.Inviska/releases/latest"><img src="https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white" alt="macOS 26+"></a>
+  <a href="https://github.com/MobiusGT/Re.Inviska/releases/latest"><img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-5E9A8E" alt="Apple Silicon"></a>
+  <a href="https://swift.org"><img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/MobiusGT/Re.Inviska/releases/latest"><img src="https://img.shields.io/github/v/release/MobiusGT/Re.Inviska?label=Release" alt="Latest Release"></a>
+</p>
 
 **Re:Inviska** is a free, open-source native macOS 26 (Apple Silicon) SwiftUI GUI for `mkvextract` and `mkvmerge`, modeled after Inviska MKV Extract v11. It is a native Apple Silicon replacement for Inviska MKV Extract for batch extracting video, audio, subtitle, chapter, tag, cuesheet, timecode, cue, and embedded font attachment files from Matroska and WebM containers.
 

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" alt="Re:Inviska App Icon" width="128" height="128">
+  <img src="docs/icon.png" alt="Re:Inviska App Icon" width="256" height="256">
 </p>
 
 <h1 align="center">Re:Inviska</h1>

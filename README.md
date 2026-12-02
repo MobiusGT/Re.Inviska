@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/icon.png" alt="Re:Inviska App Icon" width="128" height="128">
+</p>
+
 <h1 align="center">Re:Inviska</h1>
 
 [![macOS 26+](https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white)](https://github.com/MobiusGT/Re.Inviska/releases/latest)

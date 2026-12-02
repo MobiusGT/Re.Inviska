@@ -1,0 +1,206 @@
+import SwiftUI
+
+public struct CommandLineToolsSettingsView: View {
+    @Bindable var model: AppViewModel
+
+    public init(model: AppViewModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        Form {
+            Section("Tool Status") {
+                LabeledContent("Status") {
+                    statusBadge
+                }
+
+                LabeledContent("Active Source") {
+                    Text(model.toolDiscovery.source.rawValue)
+                        .foregroundStyle(model.isToolsReady ? .primary : .secondary)
+                }
+
+                LabeledContent("Installed Version") {
+                    if let installed = model.toolDiscovery.installedVersion {
+                        Text("v\(installed)")
+                            .monospacedDigit()
+                    } else {
+                        Text("Not Found")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                LabeledContent("Latest Official Version") {
+                    HStack(spacing: 6) {
+                        if model.isCheckingUpdates {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Checking…")
+                                .foregroundStyle(.secondary)
+                        } else if let latest = model.latestOfficialVersion {
+                            Text("v\(latest)")
+                                .monospacedDigit()
+                        } else if model.lastUpdateCheckError != nil {
+                            Text("Unavailable")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Unknown")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                LabeledContent("mkvmerge") {
+                    binaryPathLabel(model.toolDiscovery.mkvmergeURL)
+                }
+
+                LabeledContent("mkvextract") {
+                    binaryPathLabel(model.toolDiscovery.mkvextractURL)
+                }
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Button(primaryInstallButtonTitle) {
+                            model.installOrUpdateOfficialTools()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.installerProgress.isActive || model.isInstallingViaHomebrew)
+
+                        if model.toolInstallState == .installed {
+                            Button("Check for Updates") {
+                                Task { await model.refreshToolStatus(checkLatestOnline: true) }
+                            }
+                            .disabled(model.isCheckingUpdates || model.installerProgress.isActive)
+                        }
+
+                        if model.toolDiscovery.homebrewAvailable {
+                            Button("Install / Update via Homebrew CLI") {
+                                model.installOrUpdateViaHomebrew()
+                            }
+                            .disabled(model.installerProgress.isActive || model.isInstallingViaHomebrew)
+                        }
+                    }
+
+                    installerProgressView
+                }
+                .padding(.vertical, 2)
+            } header: {
+                Text("Official MKVToolNix Installer")
+            } footer: {
+                Text("Downloads the official Apple Silicon DMG from mkvtoolnix.download and installs MKVToolNix.app into Application Support with no Homebrew or admin password required.")
+            }
+
+            Section("Custom Directory Override") {
+                LabeledContent("Directory") {
+                    if model.customToolsDirectoryPath.isEmpty {
+                        Text("Auto-Detect")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(model.customToolsDirectoryPath)
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button("Choose Custom Directory…") {
+                        model.presentCustomToolsDirectoryPanel()
+                    }
+                    .disabled(model.installerProgress.isActive)
+
+                    Button("Reset to Auto-Detect") {
+                        model.resetCustomToolsDirectory()
+                    }
+                    .disabled(model.customToolsDirectoryPath.isEmpty || model.installerProgress.isActive)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        switch model.toolInstallState {
+        case .installed:
+            Label("Installed", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        case .updateAvailable(let latest):
+            Label("Update Available (v\(latest))", systemImage: "arrow.up.circle.fill")
+                .foregroundStyle(.orange)
+        case .notFound:
+            Label("Not Found", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+        }
+    }
+
+    private var primaryInstallButtonTitle: String {
+        switch model.toolInstallState {
+        case .notFound:
+            return "Install MKVToolNix Tools (Official)"
+        case .updateAvailable(let latest):
+            return "Update to v\(latest) (Official)"
+        case .installed:
+            return "Reinstall / Verify Tools"
+        }
+    }
+
+    @ViewBuilder
+    private func binaryPathLabel(_ url: URL?) -> some View {
+        if let url {
+            Text(url.path)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        } else {
+            Label("Not Found", systemImage: "xmark.circle")
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+    }
+
+    @ViewBuilder
+    private var installerProgressView: some View {
+        switch model.installerProgress.stage {
+        case .idle:
+            if let checkErr = model.lastUpdateCheckError {
+                Text(checkErr)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .checkingRelease, .resolvingDownload, .mounting, .installing, .verifying:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(model.installerProgress.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .downloading:
+            VStack(alignment: .leading, spacing: 4) {
+                if let fraction = model.installerProgress.fractionCompleted {
+                    ProgressView(value: fraction, total: 1.0)
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                }
+                Text(model.installerProgress.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        case .completed:
+            Label(model.installerProgress.statusText, systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.octagon.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+    }
+}

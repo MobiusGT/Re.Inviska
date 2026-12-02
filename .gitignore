@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Swift Package Manager & Build Artifacts
+.build/
+.swiftpm/
+dist/
+
+# Xcode & User State
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.xcuserdatad

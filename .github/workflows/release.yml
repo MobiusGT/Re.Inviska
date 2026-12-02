@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release (macOS 26 arm64)
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          CLEAN="${RAW#v}"
+          echo "version=${CLEAN}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${CLEAN}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure MKVToolNix is installed for integration tests
+        run: |
+          if ! command -v mkvmerge >/dev/null 2>&1 || ! command -v mkvextract >/dev/null 2>&1; then
+            brew install mkvtoolnix
+          fi
+
+      - name: Run Swift Testing suite
+        run: swift test
+
+      - name: Build and package Re.Inviska-arm64.dmg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/package-dmg.sh
+
+      - name: Verify packaged artifacts
+        run: |
+          file dist/Re.Inviska.app/Contents/MacOS/ReInviska | grep -q "arm64"
+          codesign --verify --deep --strict dist/Re.Inviska.app
+          hdiutil verify dist/Re.Inviska-arm64.dmg
+          shasum -a 256 -c dist/Re.Inviska-arm64.dmg.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "Re:Inviska ${{ steps.version.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            dist/Re.Inviska-arm64.dmg
+            dist/Re.Inviska-arm64.dmg.sha256

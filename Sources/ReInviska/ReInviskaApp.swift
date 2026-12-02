@@ -1,0 +1,116 @@
+import AppKit
+import ReInviskaCore
+import SwiftUI
+
+@MainActor
+final class ReInviskaAppDelegate: NSObject, NSApplicationDelegate {
+    weak var viewModel: AppViewModel?
+    private var pendingURLs: [URL] = []
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.setActivationPolicy(.regular)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        drainPendingURLs()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let viewModel {
+            viewModel.handleIncomingURLs(urls)
+        } else {
+            pendingURLs.append(contentsOf: urls)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            for window in sender.windows where window.identifier?.rawValue.contains("main") == true {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        return true
+    }
+
+    func attach(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        drainPendingURLs()
+    }
+
+    private func drainPendingURLs() {
+        guard let viewModel, !pendingURLs.isEmpty else { return }
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        viewModel.handleIncomingURLs(urls)
+    }
+}
+
+@main
+struct ReInviskaApp: App {
+    @NSApplicationDelegateAdaptor(ReInviskaAppDelegate.self) private var appDelegate
+    @State private var model: AppViewModel
+    @ObservedObject private var menuState: MenuState
+
+    init() {
+        let menuState = MenuState()
+        let viewModel = AppViewModel(menuState: menuState)
+        _model = State(initialValue: viewModel)
+        _menuState = ObservedObject(wrappedValue: menuState)
+    }
+
+    var body: some Scene {
+        Window(AppConstants.appDisplayName, id: "main") {
+            MainWindowView(model: model)
+                .onAppear {
+                    appDelegate.attach(viewModel: model)
+                }
+        }
+        .defaultSize(width: 960, height: 620)
+        .commands {
+            ReInviskaCommands(
+                model: model,
+                hasFiles: menuState.hasFiles,
+                canBeginExtraction: menuState.canBeginExtraction,
+                isExtracting: menuState.isExtracting,
+                isShowingLog: menuState.isShowingLog,
+                openAboutWindow: { openAboutPanel() }
+            )
+        }
+
+        Settings {
+            SettingsView(model: model)
+        }
+        .windowResizability(.contentSize)
+    }
+
+    private func openAboutPanel() {
+        AboutWindowController.shared.show()
+    }
+}
+
+@MainActor
+private final class AboutWindowController {
+    static let shared = AboutWindowController()
+    private var window: NSWindow?
+
+    func show() {
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let hosting = NSHostingController(rootView: AboutView())
+        let panel = NSWindow(contentViewController: hosting)
+        panel.title = "About \(AppConstants.appDisplayName)"
+        panel.styleMask = [.titled, .closable]
+        panel.isReleasedWhenClosed = false
+        panel.center()
+        self.window = panel
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}

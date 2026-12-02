@@ -1,0 +1,30 @@
+name: Feature Request
+description: Suggest a feature or improvement for Re:Inviska
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **Re:Inviska**? Let us know how it would improve your Matroska extraction workflow.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Workflow / Problem
+      description: Describe what you are trying to do and where Re:Inviska currently falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UI, preference, codec mapping, or CLI behavior you'd like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context (Optional)
+      description: Include Inviska v11 parity notes, sample filenames, or `mkvmerge -J` snippets if relevant.
+    validations:
+      required: false

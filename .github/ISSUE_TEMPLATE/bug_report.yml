@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Re:Inviska on macOS 26 (Apple Silicon)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **Re:Inviska**! Please fill out the details below so we can reproduce and fix it quickly.
+  - type: input
+    id: reinviska_version
+    attributes:
+      label: Re:Inviska Version
+      description: Found in Re:Inviska → About Re:Inviska
+      placeholder: "e.g. 1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version & Apple Silicon Chip
+      description: Re:Inviska requires macOS 26.0+ on Apple Silicon (arm64).
+      placeholder: "e.g. macOS 26.0 on Apple M4 Pro"
+    validations:
+      required: true
+  - type: input
+    id: mkvtoolnix_version
+    attributes:
+      label: MKVToolNix Version & Source
+      description: Found in Re:Inviska → Settings → Command-Line Tools
+      placeholder: "e.g. v99.0 (App-Managed Official / Homebrew / Custom)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Drag Sample.mkv into Files List
+        2. Select Audio Track 1 and Chapters
+        3. Click Begin
+    validations:
+      required: true
+  - type: textarea
+    id: mkvmerge_json
+    attributes:
+      label: Sample mkvmerge -J Output or Extraction Log (Optional)
+      description: Right-click the file in Re:Inviska → "Show mkvmerge JSON" (or press ⌘L for the Extraction Log) and paste relevant output here.
+      render: json
+    validations:
+      required: false

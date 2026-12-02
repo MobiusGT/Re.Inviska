@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test-package:
+    name: Test & Package (macOS 26 arm64)
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure MKVToolNix is installed for integration tests
+        run: |
+          if ! command -v mkvmerge >/dev/null 2>&1 || ! command -v mkvextract >/dev/null 2>&1; then
+            brew install mkvtoolnix
+          fi
+          mkvmerge --version
+          mkvextract --version
+
+      - name: Run Swift Testing unit & integration tests
+        run: swift test
+
+      - name: Build and package .app + .dmg
+        run: ./scripts/package-dmg.sh
+
+      - name: Verify arm64 binary, signature, DMG, and SHA-256
+        run: |
+          file dist/Re.Inviska.app/Contents/MacOS/ReInviska | grep -q "arm64"
+          codesign --verify --deep --strict dist/Re.Inviska.app
+          hdiutil verify dist/Re.Inviska-arm64.dmg
+          shasum -a 256 -c dist/Re.Inviska-arm64.dmg.sha256

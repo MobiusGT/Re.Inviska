@@ -1,66 +1,132 @@
 name: Release
 
+# Manual-only: builds, verifies, and publishes the arm64 DMG as a GitHub Release.
+# Untrusted input (inputs.version) reaches the shell only through env: and is validated before use.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 1.0.0)"
-        required: true
+        description: "Release version (e.g., 1.0.0). Leave blank to use CFBundleShortVersionString from Info.plist.in."
+        required: false
+        default: ""
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   release:
-    name: Build & Publish GitHub Release (macOS 26 arm64)
+    name: Build & publish GitHub Release (macOS 26 arm64)
     runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve release version
-        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            RAW="${{ inputs.version }}"
+          set -euo pipefail
+          version_pattern='^[0-9]+(\.[0-9]+){1,3}$'
+          raw="$INPUT_VERSION"
+          raw="${raw#"${raw%%[![:space:]]*}"}"   # trim leading whitespace
+          raw="${raw%"${raw##*[![:space:]]}"}"   # trim trailing whitespace
+          if [[ -z "$raw" ]]; then
+            raw="$(plutil -extract CFBundleShortVersionString raw -o - Info.plist.in)"
+            echo "No version input; using Info.plist.in CFBundleShortVersionString."
           else
-            RAW="${GITHUB_REF_NAME}"
+            raw="${raw#v}"
           fi
-          CLEAN="${RAW#v}"
-          echo "version=${CLEAN}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${CLEAN}" >> "$GITHUB_OUTPUT"
+          if [[ ! "$raw" =~ $version_pattern ]]; then
+            echo "::error::Release version must match ${version_pattern} (e.g. 1.1.0)."
+            # Echo only a sanitized copy: no newlines or colons, so it cannot form a workflow command.
+            printf 'Received (sanitized): %s\n' "${raw//[^[:alnum:]._-]/?}" >&2
+            exit 1
+          fi
+          {
+            echo "RELEASE_VERSION=$raw"
+            echo "TAG_NAME=v$raw"
+          } >>"$GITHUB_ENV"
+          echo "Release version: $raw (tag v$raw)"
 
-      - name: Ensure MKVToolNix is installed for integration tests
+      - name: Ensure tag and release do not already exist
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null; then
+            echo "::error::Tag ${TAG_NAME} already exists."
+            exit 1
+          fi
+          remote_tags="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG_NAME}" --jq '.[].ref')"
+          if printf '%s\n' "$remote_tags" | grep -Fxq "refs/tags/${TAG_NAME}"; then
+            echo "::error::Tag ${TAG_NAME} already exists on GitHub."
+            exit 1
+          fi
+          release_tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')"
+          if printf '%s\n' "$release_tags" | grep -Fxq "$TAG_NAME"; then
+            echo "::error::GitHub Release ${TAG_NAME} already exists."
+            exit 1
+          fi
+          echo "Tag and release ${TAG_NAME} are free."
+
+      - name: Install MKVToolNix for integration tests
+        run: |
+          set -euo pipefail
           if ! command -v mkvmerge >/dev/null 2>&1 || ! command -v mkvextract >/dev/null 2>&1; then
             brew install mkvtoolnix
           fi
+          mkvmerge --version
+          mkvextract --version
+
+      - name: Install dmgbuild in an isolated venv
+        run: |
+          set -euo pipefail
+          venv="$RUNNER_TEMP/dmgbuild-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --quiet --disable-pip-version-check "dmgbuild[badge_icons]>=1.6.7"
+          "$venv/bin/dmgbuild" --version
+          echo "DMGBUILD_BIN=$venv/bin/dmgbuild" >>"$GITHUB_ENV"
 
       - name: Run Swift Testing suite
         run: swift test
 
       - name: Build and package Re.Inviska-arm64.dmg
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: ./scripts/package-dmg.sh
+        run: VERSION="$RELEASE_VERSION" ./scripts/package-dmg.sh
 
       - name: Verify packaged artifacts
         run: |
-          file dist/Re.Inviska.app/Contents/MacOS/ReInviska | grep -q "arm64"
+          set -euo pipefail
+          arch_info="$(file dist/Re.Inviska.app/Contents/MacOS/ReInviska)"
+          echo "$arch_info"
+          [[ "$arch_info" == *arm64* && "$arch_info" != *x86_64* ]]
           codesign --verify --deep --strict dist/Re.Inviska.app
           hdiutil verify dist/Re.Inviska-arm64.dmg
-          shasum -a 256 -c dist/Re.Inviska-arm64.dmg.sha256
+          (cd dist && shasum -a 256 -c Re.Inviska-arm64.dmg.sha256)
+          [[ "$(plutil -extract CFBundleShortVersionString raw -o - dist/Re.Inviska.app/Contents/Info.plist)" == "$RELEASE_VERSION" ]]
+          [[ "$(plutil -extract CFBundleVersion raw -o - dist/Re.Inviska.app/Contents/Info.plist)" == "$RELEASE_VERSION" ]]
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: "Re:Inviska ${{ steps.version.outputs.tag }}"
-          generate_release_notes: true
-          files: |
-            dist/Re.Inviska-arm64.dmg
-            dist/Re.Inviska-arm64.dmg.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG_NAME" \
+            dist/Re.Inviska-arm64.dmg \
+            dist/Re.Inviska-arm64.dmg.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Re:Inviska $TAG_NAME" \
+            --generate-notes

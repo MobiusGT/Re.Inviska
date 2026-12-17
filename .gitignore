@@ -16,3 +16,6 @@ xcuserdata/
 *.xcuserstate
 *.moved-aside
 *.xcuserdatad
+
+# Local agent work log (never committed)
+/.llm-work-log.md

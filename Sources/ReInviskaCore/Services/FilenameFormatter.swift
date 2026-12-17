@@ -5,6 +5,7 @@ public enum FilenameFormatter: Sendable {
     private static let colonScalar = UnicodeScalar(0x3A)!      // ":"
     private static let backslashScalar = UnicodeScalar(0x5C)!  // "\\"
     private static let underscoreScalar = UnicodeScalar(0x5F)! // "_"
+    private static let dotScalar = UnicodeScalar(0x2E)!        // "."
 
     /// Sanitizes filename components at the Unicode scalar level so combining marks
     /// (e.g., U+034F, U+0301, U+FE0F) cannot hide ASCII `/`, `:`, or `\\`, while
@@ -33,11 +34,21 @@ public enum FilenameFormatter: Sendable {
         if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
             return fallback
         }
-        if cleaned.hasPrefix(".") {
-            let stripped = cleaned.drop(while: { $0 == "." })
+        if hasLeadingDot(cleaned) {
+            let stripped = droppingLeadingDots(cleaned)
             return stripped.isEmpty ? fallback : "_\(stripped)"
         }
         return cleaned
+    }
+
+    /// Scalar-level leading-dot check: `String.hasPrefix(".")` compares grapheme clusters, so a dot
+    /// followed by a combining mark (`".\u{034F}zshrc"`) would slip past it as a hidden file.
+    static func hasLeadingDot(_ name: String) -> Bool {
+        name.unicodeScalars.first == dotScalar
+    }
+
+    private static func droppingLeadingDots(_ name: String) -> String {
+        String(String.UnicodeScalarView(name.unicodeScalars.drop(while: { $0 == dotScalar })))
     }
 
     public static func resolvedLanguageCode(
@@ -68,18 +79,33 @@ public enum FilenameFormatter: Sendable {
         return sanitized.isEmpty ? nil : sanitized
     }
 
-    /// Inviska v11 format:
-    /// `<baseName>_track<id>[_<sanitizedName>][.<lang>].<ext>`
-    /// Language code always sits immediately before `.<ext>` and is omitted when `und` or empty.
+    /// Suffix appended after the language code for forced tracks when `appendForcedTag` is on.
+    public static let forcedTag = "forced"
+
+    /// Track output filename for `preferences.filenameStyle`:
+    /// - `.inviskaClassic` (Inviska v11): `<baseName>_track<id>[_<trackName>][_<disambiguator>][.<lang>][.forced].<ext>`
+    /// - `.mediaServer`: `<baseName>[_<trackName>][_<disambiguator>][.<lang>][.forced].<ext>`
+    ///
+    /// The language code is omitted when `und` or empty; `.forced` is added only when
+    /// `appendForcedTag` is on and the track is forced, and always sits right before `.<ext>`.
+    /// `disambiguator` is set by `MKVExtractRunner.resolvePlan` when two tracks in one file
+    /// would otherwise share a name.
     public static func trackFilename(
         baseName: String,
         track: MKVTrack,
-        preferences: ExtractionPreferences
+        preferences: ExtractionPreferences,
+        disambiguator: String? = nil
     ) -> String {
         let safeBase = safeBaseName(baseName)
         let ext = CodecExtensionMapper.fileExtension(for: track.codecID)
 
-        var stem = "\(safeBase)_track\(track.id)"
+        var stem: String
+        switch preferences.filenameStyle {
+        case .inviskaClassic:
+            stem = "\(safeBase)_track\(track.id)"
+        case .mediaServer:
+            stem = safeBase
+        }
 
         if preferences.includeTrackNameInFilenames,
            let rawTrackName = track.trackName {
@@ -89,11 +115,70 @@ public enum FilenameFormatter: Sendable {
             }
         }
 
-        if let lang = resolvedLanguageCode(for: track, format: preferences.languageCodeFormat) {
-            return "\(stem).\(lang).\(ext)"
+        if let disambiguator {
+            let safeDisambiguator = sanitize(disambiguator)
+            if !safeDisambiguator.isEmpty {
+                stem += "_\(safeDisambiguator)"
+            }
         }
 
-        return "\(stem).\(ext)"
+        var components = [stem]
+        if let lang = resolvedLanguageCode(for: track, format: preferences.languageCodeFormat) {
+            components.append(lang)
+        }
+        if preferences.appendForcedTag && track.isForced {
+            components.append(forcedTag)
+        }
+        components.append(ext)
+        return components.joined(separator: ".")
+    }
+
+    /// Representative forced subtitle filename for the Settings live preview
+    /// (`Episode_01_track3.eng.forced.ass` with default preferences).
+    public static func previewTrackFilename(preferences: ExtractionPreferences) -> String {
+        trackFilename(baseName: previewBaseName, track: previewTrack, preferences: preferences)
+    }
+
+    /// `previewTrackFilename(preferences:)` prefixed with the per-file subfolder
+    /// (`Episode_01/…`) when `createSubfolderPerFile` is on.
+    public static func previewRelativeOutputPath(preferences: ExtractionPreferences) -> String {
+        let fileName = previewTrackFilename(preferences: preferences)
+        guard preferences.createSubfolderPerFile else { return fileName }
+        return "\(safeBaseName(previewBaseName))/\(fileName)"
+    }
+
+    private static let previewBaseName = "Episode_01"
+
+    private static let previewTrack = MKVTrack(
+        id: 3,
+        type: .subtitles,
+        typeIndex: 2,
+        codec: "SubStationAlpha",
+        codecID: "S_TEXT/ASS",
+        trackName: "Signs & Songs",
+        language: "eng",
+        languageIETF: "en-US",
+        isForced: true
+    )
+
+    /// Directory that receives every output of one source file: `outputDirectory` itself, or
+    /// `<outputDirectory>/<safeBaseName(baseName)>/` when `createSubfolderPerFile` is on.
+    /// The folder name goes through Unicode scalar sanitization, dotfile neutralization, and
+    /// `containedOutputURL`, so it is always a direct child of `outputDirectory`.
+    public static func perFileOutputDirectory(
+        outputDirectory: URL,
+        baseName: String,
+        preferences: ExtractionPreferences
+    ) -> URL {
+        let baseDir = URL(fileURLWithPath: outputDirectory.path, isDirectory: true).standardizedFileURL
+        guard preferences.createSubfolderPerFile else { return baseDir }
+
+        let contained = containedOutputURL(
+            in: baseDir,
+            fileName: safeBaseName(baseName),
+            fallbackFileName: "output"
+        )
+        return URL(fileURLWithPath: contained.path, isDirectory: true).standardizedFileURL
     }
 
     public static func chaptersFilename(baseName: String, format: ChapterFormat) -> String {
@@ -121,8 +206,8 @@ public enum FilenameFormatter: Sendable {
         if sanitized.isEmpty || sanitized == "." || sanitized == ".." {
             return "attachment_\(attachment.id)"
         }
-        if sanitized.hasPrefix(".") {
-            let stripped = sanitized.drop(while: { $0 == "." })
+        if hasLeadingDot(sanitized) {
+            let stripped = droppingLeadingDots(sanitized)
             if stripped.isEmpty {
                 return "attachment_\(attachment.id)"
             }
@@ -148,7 +233,7 @@ public enum FilenameFormatter: Sendable {
                   name == expectedName,
                   name != ".",
                   name != "..",
-                  !name.hasPrefix("."),
+                  !hasLeadingDot(name),
                   !name.unicodeScalars.contains(slashScalar),
                   !name.unicodeScalars.contains(UnicodeScalar(0x00)!) else {
                 return false
@@ -157,7 +242,7 @@ public enum FilenameFormatter: Sendable {
         }
 
         if !fileName.isEmpty,
-           !fileName.hasPrefix("."),
+           !hasLeadingDot(fileName),
            fileName != ".",
            fileName != "..",
            !fileName.unicodeScalars.contains(slashScalar),
@@ -196,10 +281,14 @@ public enum FilenameFormatter: Sendable {
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
         reservedPaths: inout Set<String>
     ) -> URL {
+        let unique = uniqueOutputURL(for: targetURL) { fileExists($0) || reservedPaths.contains($0.path) }
+        reservedPaths.insert(unique.path)
+        return unique
+    }
+
+    static func uniqueOutputURL(for targetURL: URL, isTaken: (URL) -> Bool) -> URL {
         let standardizedTarget = targetURL.standardizedFileURL
-        let canonicalOriginal = standardizedTarget.path
-        if !fileExists(standardizedTarget) && !reservedPaths.contains(canonicalOriginal) {
-            reservedPaths.insert(canonicalOriginal)
+        if !isTaken(standardizedTarget) {
             return standardizedTarget
         }
 
@@ -211,9 +300,7 @@ public enum FilenameFormatter: Sendable {
         while true {
             let candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
             let candidateURL = directory.appendingPathComponent(candidateName, isDirectory: false).standardizedFileURL
-            let canonicalCandidate = candidateURL.path
-            if !fileExists(candidateURL) && !reservedPaths.contains(canonicalCandidate) {
-                reservedPaths.insert(canonicalCandidate)
+            if !isTaken(candidateURL) {
                 return candidateURL
             }
             counter += 1

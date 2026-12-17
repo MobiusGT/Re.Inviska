@@ -20,7 +20,7 @@
 
 | Main Window | Preferences | Command-Line Tools |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/main-dark.png" width="380" alt="Re:Inviska main window in dark mode with the Files List and Batch Extract by track number, language, and flag"><br><sub>Files List and Batch Extract by track, language, and flag.</sub> | <img src="docs/screenshots/preferences-dark.png" width="190" alt="Re:Inviska Preferences in dark mode with filename style, live filename preview, accent picker, and app updates"><br><sub>Filename styles, live preview, accent picker, updates.</sub> | <img src="docs/screenshots/tools-dark.png" width="190" alt="Re:Inviska Command-Line Tools settings in dark mode with app-managed MKVToolNix and the built-in installer"><br><sub>Tool status and the built-in MKVToolNix Installer.</sub> |
+| <img src="docs/screenshots/main-dar1k.png" width="380" alt="Re:Inviska main window in dark mode with the Files List and Batch Extract by track number, language, and flag"><br><sub>Files List and Batch Extract by track, language, and flag.</sub> | <img src="docs/screenshots/preferences-dark.png" width="190" alt="Re:Inviska Preferences in dark mode with filename style, live filename preview, accent picker, and app updates"><br><sub>Filename styles, live preview, accent picker, updates.</sub> | <img src="docs/screenshots/tools-dark.png" width="190" alt="Re:Inviska Command-Line Tools settings in dark mode with app-managed MKVToolNix and the built-in installer"><br><sub>Tool status and the built-in MKVToolNix Installer.</sub> |
 
 ---
 

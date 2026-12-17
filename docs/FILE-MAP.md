@@ -40,8 +40,10 @@
 | Test | `Tests/ReInviskaCoreTests/DemoSnapshotDataTests.swift` | Demo fixture richness, no `/Users/` paths, offline guards, launch flags, theme mapping |
 | Test | `Tests/ReInviskaCoreTests/MKVMergeInspectorTests.swift`, `CodecExtensionMapperTests.swift` | `mkvmerge -J` parsing; codec → extension table |
 | Test | `Tests/ReInviskaCoreTests/MKVToolNixInstallerServiceTests.swift`, `ToolDiscoveryServiceTests.swift` | Installer checksum/signature/mount; tool discovery |
-| Script | `scripts/package-dmg.sh` | Release build → `dist/Re.Inviska.app` (Info.plist, ad-hoc sign) → `Re.Inviska-arm64.dmg` + `.sha256` |
+| Packaging | `Info.plist.in` | Complete app `Info.plist` (bundle ID, `ReInviska` executable, `Re:Inviska` names, arm64, macOS 26, Matroska/WebM document types) + default version |
+| Script | `scripts/package-dmg.sh` | Version (`Info.plist.in` or validated `VERSION`) → arm64 release build → staged `.app` (ad-hoc sign) → `dmgbuild` → `hdiutil verify` + read-only content check → `dist/` + `.sha256` |
+| Script | `scripts/dmgbuild-settings.py` | `dmgbuild` settings (`-D app/background/badge_icon`): UDZO HFS+, 600×400 window, icon positions, badged volume icon |
+| Script | `scripts/generate-dmg-background.swift` | DMG background renderer (1x + 2x PNG): arrow, instructions, label plates, Gatekeeper hint |
 | Script | `scripts/generate-icon.swift` | App icon renderer (teal `#5E9A8E` on dark) |
-| CI | `.github/workflows/ci.yml` | Push/PR: `swift test`, package, four verification checks |
-| CI | `.github/workflows/release.yml` | Release build + GitHub Release (`workflow_dispatch`; also `v*` tags until migration) |
+| CI | `.github/workflows/release.yml` | Only workflow, manual `workflow_dispatch`: validate version, refuse existing tag/release, test, package, verify, `gh release create` |
 | Docs | `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/screenshots/` | Agent contract, Claude entry point, user docs, README images |

@@ -8,12 +8,12 @@ final class ReInviskaAppDelegate: NSObject, NSApplicationDelegate {
     private var pendingURLs: [URL] = []
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // `swift run` starts a bare executable with no Dock icon or menu bar; the bundled app is already regular.
         NSApplication.shared.setActivationPolicy(.regular)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApplication.shared.setActivationPolicy(.regular)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        NSApplication.shared.activate()
         drainPendingURLs()
     }
 
@@ -65,6 +65,7 @@ struct ReInviskaApp: App {
     private let demoOptions: DemoLaunchOptions
 
     init() {
+        LaunchDefaults.register()
         // `--demo-mode` swaps in the deterministic, offline README screenshot fixture.
         let demoOptions = DemoLaunchOptions()
         let menuState = MenuState()
@@ -112,6 +113,19 @@ struct ReInviskaApp: App {
     }
 }
 
+/// Registration-domain defaults (never persisted) that must exist before `NSApplication` finishes launching.
+private enum LaunchDefaults {
+    /// AppKit's launch-time argument scan reads every `-flag` as taking the next token as its value and
+    /// opens any leftover token as a document. A valueless flag shifts that pairing: in
+    /// `--demo-mode -ApplePersistenceIgnoreState YES`, `--demo-mode` swallows the persistence flag and
+    /// `YES` becomes a file to open, so SwiftUI treats the launch as a document open and never presents
+    /// the main window. Real documents still arrive through Apple Events (Finder, `open -a`, Dock) and drag
+    /// and drop; only stray command-line tokens stop counting as files.
+    static func register() {
+        UserDefaults.standard.register(defaults: ["NSTreatUnknownArgumentsAsOpen": false])
+    }
+}
+
 /// `--demo-mode --demo-settings[=<tab>]`: opens Settings at the requested tab once the main window is up.
 private struct DemoSettingsLauncher: ViewModifier {
     let model: AppViewModel
@@ -137,7 +151,7 @@ private final class AboutWindowController {
     func show(model: AppViewModel) {
         if let window {
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             return
         }
 
@@ -149,6 +163,6 @@ private final class AboutWindowController {
         panel.center()
         self.window = panel
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 }

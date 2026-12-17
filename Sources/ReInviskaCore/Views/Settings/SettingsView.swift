@@ -52,6 +52,8 @@ public struct SettingsView: View {
                     Label("github.com/MobiusGT/Re.Inviska", systemImage: "link")
                         .font(.caption)
                 }
+                // `Link` draws in the fixed system link color; follow the Accent Color preference instead.
+                .foregroundStyle(.tint)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)

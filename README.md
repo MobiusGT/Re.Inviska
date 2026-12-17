@@ -1,5 +1,7 @@
-<p align="center"><img src="docs/app-icon.png" width="256" height="256" alt="Re:Inviska app icon"></p>
-<h1 align="center">Re:Inviska</h1>
+<p align="center">
+  <img src="docs/Banner.png" alt="Re:Inviska Banner">
+</p>
+
 
 <p align="center">
   <a href="https://github.com/MobiusGT/Re.Inviska/releases/latest"><img src="https://img.shields.io/github/v/release/MobiusGT/Re.Inviska?style=for-the-badge" alt="Re:Inviska latest GitHub release"></a>

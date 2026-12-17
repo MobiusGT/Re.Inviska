@@ -6,6 +6,31 @@ import Testing
 @Suite("AppViewModel")
 @MainActor
 struct AppViewModelTests {
+    @Test("Replacing the startup task keeps a queued Finder document for the next launch check")
+    func cancelledStartupPreservesOpenEvent() async throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let model = AppViewModel(userDefaults: scratch.defaults)
+        model.enterDemoSnapshotMode() // Keep discovery offline and the tools unavailable.
+        model.preferences.checkForAppUpdatesOnLaunch = false
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mkv")
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        model.handleIncomingURLs([file])
+
+        let first = Task { @MainActor in await model.performStartupChecks() }
+        first.cancel()
+        await first.value
+        #expect(model.alertErrorMessage == nil)
+
+        // A real open request reaches the missing-tool check without spawning a process.
+        await model.performStartupChecks()
+        #expect(model.alertErrorMessage?.contains("mkvmerge") == true)
+        #expect(model.logs.count == 1)
+        await model.performStartupChecks()
+        #expect(model.logs.count == 1)
+    }
+
     @Test("Batch Extract dynamically reflects union of loaded files and live-syncs selections")
     func batchExtractLiveSync() throws {
         let scratch = try IsolatedTestDefaults()

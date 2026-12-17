@@ -43,10 +43,11 @@ jobs:
           raw="$INPUT_VERSION"
           raw="${raw#"${raw%%[![:space:]]*}"}"   # trim leading whitespace
           raw="${raw%"${raw##*[![:space:]]}"}"   # trim trailing whitespace
-          raw="${raw#v}"
           if [[ -z "$raw" ]]; then
             raw="$(plutil -extract CFBundleShortVersionString raw -o - Info.plist.in)"
             echo "No version input; using Info.plist.in CFBundleShortVersionString."
+          else
+            raw="${raw#v}"
           fi
           if [[ ! "$raw" =~ $version_pattern ]]; then
             echo "::error::Release version must match ${version_pattern} (e.g. 1.1.0)."

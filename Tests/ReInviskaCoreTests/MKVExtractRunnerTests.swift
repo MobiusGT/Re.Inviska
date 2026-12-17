@@ -759,6 +759,62 @@ struct ParallelMKVExtractRunnerTests {
         }
     }
 
+    @Test("Rejects links at Fonts and at the output file before launching extraction",
+          arguments: ["Fonts", "existing", "dangling", "hard"])
+    func linkedOutput(_ kind: String) async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = work.appendingPathComponent("out", isDirectory: true)
+        let folder = root.appendingPathComponent("Episode", isDirectory: true)
+        let fonts = folder.appendingPathComponent("Fonts", isDirectory: true)
+        let file = fonts.appendingPathComponent("Font.ttf")
+        let outside = work.appendingPathComponent("outside")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        if kind == "Fonts" {
+            try fm.createDirectory(at: outside, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(at: fonts, withDestinationURL: outside)
+        } else {
+            try fm.createDirectory(at: fonts, withIntermediateDirectories: false)
+            if kind != "dangling" { try Data("original".utf8).write(to: outside) }
+            if kind == "hard" {
+                try fm.linkItem(at: outside, to: file)
+            } else {
+                try fm.createSymbolicLink(at: file, withDestinationURL: outside)
+            }
+        }
+        let plan = ExtractionPlan(
+            sourceURL: work.appendingPathComponent("Episode.mkv"), outputDirectory: root,
+            selectedTracks: [], extractTimecodes: false, extractCues: false, extractChapters: false,
+            extractTags: false, extractCuesheet: false,
+            selectedAttachments: [MKVAttachment(id: 1, fileName: "Font.ttf", isSelected: true)],
+            preferences: ExtractionPreferences(existingFileBehavior: kind == "dangling" ? .autoRename : .overwrite,
+                                               createSubfolderPerFile: true)
+        )
+        let expected: MKVExtractRunnerError = kind == "Fonts"
+            ? .outputDirectoryEscapesContainment(path: fonts.standardizedFileURL.path)
+            : .unsafeOutputFile(path: file.standardizedFileURL.path)
+        await #expect(throws: expected) {
+            _ = try await MKVExtractRunner().extract(plan: plan, mkvextractURL: work.appendingPathComponent("missing")) { _ in }
+        }
+    }
+
+    @Test("Track and attachment destinations cannot collide within a plan", arguments: ExistingFileBehavior.allCases)
+    func mixedOutputCollisions(behavior: ExistingFileBehavior) {
+        let prefs = ExtractionPreferences(extractAttachmentsToFontsFolder: false,
+                                          existingFileBehavior: behavior, filenameStyle: .mediaServer)
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [Self.subtitle(3)], attachments: [
+                MKVAttachment(id: 1, fileName: "Episode_01.eng.srt", isSelected: true),
+                MKVAttachment(id: 2, fileName: "episode_01.eng.SRT", isSelected: true)
+            ], preferences: prefs), fileExists: { _ in false }
+        )
+        let names = resolved.outputFiles.map { $0.lastPathComponent.lowercased() }
+        #expect(names.count == (behavior == .skip ? 1 : 3))
+        #expect(Set(names).count == names.count)
+        #expect(resolved.skippedFiles.count == (behavior == .skip ? 2 : 0))
+    }
+
     // MARK: Media-server duplicate disambiguation
 
     @Test(
@@ -802,6 +858,10 @@ struct ParallelMKVExtractRunnerTests {
     @Test(
         "Disambiguation is case-insensitive and survives track names that mimic the disambiguator",
         arguments: [
+            (
+                [subtitle(3, name: "Straße"), subtitle(4, name: "STRASSE")],
+                ["3:/Out/Episode_01_Straße.eng.srt", "4:/Out/Episode_01_STRASSE_track4.eng.srt"]
+            ),
             (
                 [subtitle(3, name: "Signs"), subtitle(4, name: "SIGNS")],
                 ["3:/Out/Episode_01_Signs.eng.srt", "4:/Out/Episode_01_SIGNS_track4.eng.srt"]
@@ -847,6 +907,7 @@ struct ParallelMKVExtractRunnerTests {
             ("3:/Out/Episode_01_track3.eng.forced.srt", "3:/Out/Episode_01_track3.eng.forced.srt"),
             ("/Out/My Movie.mkv", "'/Out/My Movie.mkv'"),
             ("/Out/Director's Cut.mkv", "'/Out/Director'\\''s Cut.mkv'"),
+            ("a'\u{034F}b", "'a'\\''\u{034F}b'"),
             ("'", "''\\'''"),
             ("/Out/The \"Best\" Cut.mkv", "'/Out/The \"Best\" Cut.mkv'"),
             ("/Out/$(whoami).mkv", "'/Out/$(whoami).mkv'"),

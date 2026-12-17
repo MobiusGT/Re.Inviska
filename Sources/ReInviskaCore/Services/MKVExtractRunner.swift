@@ -40,11 +40,14 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
 public enum MKVExtractRunnerError: Error, LocalizedError, Equatable, Sendable {
     /// An output directory resolves (through a symlink) outside the plan's output directory.
     case outputDirectoryEscapesContainment(path: String)
+    case unsafeOutputFile(path: String)
 
     public var errorDescription: String? {
         switch self {
         case .outputDirectoryEscapesContainment(let path):
             "Refusing to write into \(path): it resolves outside the chosen output folder."
+        case .unsafeOutputFile(let path):
+            "Refusing to overwrite a link or special file at \(path)."
         }
     }
 }
@@ -139,28 +142,23 @@ public struct MKVExtractRunner: Sendable {
             guard isContained(standardizedTarget, in: expectedDirectory) else {
                 return nil
             }
-            switch behavior {
-            case .overwrite:
-                reservedPaths.insert(standardizedTarget.path)
-                return standardizedTarget
-            case .skip:
-                if fileExists(standardizedTarget) || reservedPaths.contains(standardizedTarget.path) {
-                    skippedFiles.append(standardizedTarget)
-                    return nil
+            let key = collisionKey(standardizedTarget.path)
+            let reserved = reservedPaths.contains(key)
+            if behavior == .skip && (reserved || fileExists(standardizedTarget)) {
+                skippedFiles.append(standardizedTarget)
+                return nil
+            }
+            // Overwrite applies to existing files, never to another output in this invocation.
+            if reserved || behavior == .autoRename {
+                let unique = FilenameFormatter.uniqueOutputURL(for: standardizedTarget) {
+                    reservedPaths.contains(collisionKey($0.path)) || fileExists($0)
                 }
-                reservedPaths.insert(standardizedTarget.path)
-                return standardizedTarget
-            case .autoRename:
-                let unique = FilenameFormatter.uniqueOutputURL(
-                    for: standardizedTarget,
-                    fileExists: fileExists,
-                    reservedPaths: &reservedPaths
-                )
-                guard isContained(unique, in: expectedDirectory) else {
-                    return nil
-                }
+                guard isContained(unique, in: expectedDirectory) else { return nil }
+                reservedPaths.insert(collisionKey(unique.path))
                 return unique
             }
+            reservedPaths.insert(key)
+            return standardizedTarget
         }
 
         let validTracks = plan.selectedTracks.filter { $0.id >= 0 }
@@ -313,6 +311,11 @@ public struct MKVExtractRunner: Sendable {
         )
     }
 
+    // Case-insensitive APFS also equates names such as Straße and STRASSE.
+    private static func collisionKey(_ path: String) -> String {
+        path.folding(options: .caseInsensitive, locale: nil)
+    }
+
     /// Track filenames for `tracks` in order, none sharing a name within this one invocation.
     /// A track whose name is already taken (compared case-insensitively, as on default APFS)
     /// is renamed with a `track<id>` disambiguator, then `track<id>_2`, `track<id>_3`, …;
@@ -333,7 +336,7 @@ public struct MKVExtractRunner: Sendable {
                 preferences: preferences
             )
             var attempt = 1
-            while usedKeys.contains(filename.lowercased()) {
+            while !usedKeys.insert(collisionKey(filename)).inserted {
                 let disambiguator = attempt == 1 ? "track\(track.id)" : "track\(track.id)_\(attempt)"
                 filename = FilenameFormatter.trackFilename(
                     baseName: baseName,
@@ -343,7 +346,6 @@ public struct MKVExtractRunner: Sendable {
                 )
                 attempt += 1
             }
-            usedKeys.insert(filename.lowercased())
             filenames.append(filename)
         }
         return filenames
@@ -433,7 +435,8 @@ public struct MKVExtractRunner: Sendable {
         if !token.isEmpty, token.unicodeScalars.allSatisfy(isShellSafe) {
             return token
         }
-        return "'" + token.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        // A combining mark can join the quote in one grapheme, but the shell still sees it.
+        return "'" + token.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
     }
 
     private static func isShellSafe(_ scalar: Unicode.Scalar) -> Bool {
@@ -474,6 +477,19 @@ public struct MKVExtractRunner: Sendable {
 
         for directory in resolved.requiredDirectories {
             try Self.createContainedDirectory(directory, within: normalizedOutDir)
+        }
+        // Inspect the final directory entry without following it. A dangling symlink
+        // also passes fileExists and can redirect even a new auto-renamed output.
+        for file in resolved.outputFiles {
+            do {
+                let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+                guard attributes[.type] as? FileAttributeType == .typeRegular,
+                      attributes[.referenceCount] as? Int == 1 else {
+                    throw MKVExtractRunnerError.unsafeOutputFile(path: file.path)
+                }
+            } catch CocoaError.fileReadNoSuchFile {
+                continue
+            }
         }
 
         let diagnostics = OSAllocatedUnfairLock(initialState: Diagnostics())

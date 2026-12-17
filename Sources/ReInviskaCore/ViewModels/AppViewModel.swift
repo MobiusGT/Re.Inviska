@@ -256,12 +256,18 @@ public final class AppViewModel {
             await model.checkForAppUpdatesIfNeeded()
         }
         await refreshToolStatus(checkLatestOnline: true)
+        // SwiftUI can replace the window task while a cold document launch is
+        // discovering tools. Leave the queue intact for the replacement task.
+        guard !Task.isCancelled else { return }
         didFinishInitialToolCheck = true
 
         if !queuedOpenURLs.isEmpty {
             let urls = queuedOpenURLs
             queuedOpenURLs.removeAll()
-            await addURLs(urls)
+            // Once dequeued, inspection belongs to the model just like a later Finder open.
+            await trackTask { model in
+                await model.addURLs(urls)
+            }.value
         }
     }
 
@@ -1502,7 +1508,8 @@ public final class AppViewModel {
 
     // MARK: - Task Tracking & Persistence Helpers
 
-    private func trackTask(_ operation: @escaping @MainActor (AppViewModel) async -> Void) {
+    @discardableResult
+    private func trackTask(_ operation: @escaping @MainActor (AppViewModel) async -> Void) -> Task<Void, Never> {
         let taskID = UUID()
         let task = Task { [weak self] in
             guard let model = self else { return }
@@ -1510,6 +1517,7 @@ public final class AppViewModel {
             await operation(model)
         }
         activeAuxiliaryTasks[taskID] = task
+        return task
     }
 
     private func updateInspectingState() {

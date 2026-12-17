@@ -281,10 +281,14 @@ public enum FilenameFormatter: Sendable {
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
         reservedPaths: inout Set<String>
     ) -> URL {
+        let unique = uniqueOutputURL(for: targetURL) { fileExists($0) || reservedPaths.contains($0.path) }
+        reservedPaths.insert(unique.path)
+        return unique
+    }
+
+    static func uniqueOutputURL(for targetURL: URL, isTaken: (URL) -> Bool) -> URL {
         let standardizedTarget = targetURL.standardizedFileURL
-        let canonicalOriginal = standardizedTarget.path
-        if !fileExists(standardizedTarget) && !reservedPaths.contains(canonicalOriginal) {
-            reservedPaths.insert(canonicalOriginal)
+        if !isTaken(standardizedTarget) {
             return standardizedTarget
         }
 
@@ -296,9 +300,7 @@ public enum FilenameFormatter: Sendable {
         while true {
             let candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
             let candidateURL = directory.appendingPathComponent(candidateName, isDirectory: false).standardizedFileURL
-            let canonicalCandidate = candidateURL.path
-            if !fileExists(candidateURL) && !reservedPaths.contains(canonicalCandidate) {
-                reservedPaths.insert(canonicalCandidate)
+            if !isTaken(candidateURL) {
                 return candidateURL
             }
             counter += 1

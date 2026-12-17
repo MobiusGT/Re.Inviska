@@ -280,31 +280,34 @@ public struct AppUpdateService: Sendable {
         return AppRelease(version: version, tagName: tag, releaseURL: releaseURL)
     }
 
-    /// HTTPS on exactly `api.github.com`, default port, no userinfo.
-    public static func isAllowedAPIURL(_ url: URL) -> Bool {
+    // URL.port is also nil for an empty or overflowing port. Check the serialized
+    // authority as well so those forms cannot pass as an omitted port.
+    private static func hasPinnedOrigin(_ url: URL, host: String) -> Bool {
         url.scheme?.lowercased() == "https"
-            && url.host?.lowercased() == apiHost
+            && url.host?.lowercased() == host
             && url.port == nil
             && url.user == nil
             && url.password == nil
+            && url.absoluteString.lowercased().hasPrefix("https://\(host)/")
+    }
+
+    /// HTTPS on exactly `api.github.com`, default port, no userinfo.
+    public static func isAllowedAPIURL(_ url: URL) -> Bool {
+        hasPinnedOrigin(url, host: apiHost)
     }
 
     /// HTTPS on exactly `github.com`, default port, no userinfo, query, fragment, or dot segments
     /// (decoded or percent-encoded), with a case-sensitive `/MobiusGT/Re.Inviska/releases/` path prefix.
     public static func isAllowedReleasePageURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == releasePageHost,
-              url.port == nil,
-              url.user == nil,
-              url.password == nil,
+        guard hasPinnedOrigin(url, host: releasePageHost),
               url.query == nil,
               url.fragment == nil,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return false
         }
 
-        let encodedPath = components.percentEncodedPath
-        if encodedPath.lowercased().contains("%2e") || encodedPath.lowercased().contains("%2f") {
+        let encodedPath = components.percentEncodedPath.lowercased()
+        if encodedPath.contains("..") || encodedPath.contains("%2e") || encodedPath.contains("%2f") {
             return false
         }
 

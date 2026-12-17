@@ -46,5 +46,5 @@
 | Script | `scripts/generate-dmg-background.swift` | DMG background renderer (1x + 2x PNG): arrow, instructions, label plates, Gatekeeper hint |
 | Script | `scripts/generate-icon.swift` | App icon renderer (teal `#5E9A8E` on dark) |
 | CI | `.github/workflows/release.yml` | Only workflow, manual `workflow_dispatch`: validate version, refuse existing tag/release, test, package, verify, `gh release create` |
-| Docs | `AGENTS.md`, `CLAUDE.md`, `README.md` | Agent contract, Claude entry point, user docs (icon, dark screenshots, install, AI disclosure) |
-| Assets | `docs/app-icon.png`, `docs/screenshots/{main,preferences,tools}-dark.png` | README icon (512×512) + `--demo-mode` dark-mode 2x window captures |
+| Docs | `AGENTS.md`, `CLAUDE.md`, `README.md` | Agent contract, Claude entry point, user docs (banner, dark screenshots, install, AI disclosure) |
+| Assets | `docs/Banner.png`, `docs/app-icon.png`, `docs/screenshots/{main,preferences,tools}-dark.png` | README banner, app icon (512×512) and `--demo-mode` dark-mode 2x window captures |

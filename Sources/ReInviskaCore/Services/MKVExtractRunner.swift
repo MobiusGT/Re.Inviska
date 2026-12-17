@@ -11,6 +11,19 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
         !outputFiles.isEmpty && arguments.count > 2
     }
 
+    /// Unique parent directories of `outputFiles`, parents before children, which `extract`
+    /// creates before launching `mkvextract` (per-file subfolder, `Fonts/`).
+    public var requiredDirectories: [URL] {
+        let paths = Set(outputFiles.map { $0.deletingLastPathComponent().standardizedFileURL.path })
+        return paths
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            .sorted { lhs, rhs in
+                let lhsDepth = lhs.pathComponents.count
+                let rhsDepth = rhs.pathComponents.count
+                return lhsDepth == rhsDepth ? lhs.path < rhs.path : lhsDepth < rhsDepth
+            }
+    }
+
     public init(
         arguments: [String],
         outputFiles: [URL],
@@ -24,6 +37,18 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
     }
 }
 
+public enum MKVExtractRunnerError: Error, LocalizedError, Equatable, Sendable {
+    /// An output directory resolves (through a symlink) outside the plan's output directory.
+    case outputDirectoryEscapesContainment(path: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .outputDirectoryEscapesContainment(let path):
+            "Refusing to write into \(path): it resolves outside the chosen output folder."
+        }
+    }
+}
+
 public struct MKVExtractRunner: Sendable {
     public static let maxDiagnosticsPerSeverity: Int = 100
     public static let maxDiagnosticLineLength: Int = 2_048
@@ -34,6 +59,9 @@ public struct MKVExtractRunner: Sendable {
     /// and assembles a single multi-mode `mkvextract <sourcePath> --gui-mode ...` argument array.
     /// Rejects non-file URLs, normalizes all paths to absolute `/` paths (blocking `-` / `@` injection),
     /// enforces non-negative track/attachment IDs, and asserts directory containment for every output target.
+    /// With `createSubfolderPerFile`, every output lands in `<outputDirectory>/<sanitizedBaseName>/`
+    /// (attachments in its `Fonts/` when enabled). Track filenames that would collide within this one
+    /// invocation (e.g. two `.mediaServer` English subtitles) get a deterministic `_track<id>` disambiguator.
     public static func resolvePlan(
         _ plan: ExtractionPlan,
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
@@ -49,13 +77,12 @@ public struct MKVExtractRunner: Sendable {
 
         let normalizedSourceURL = URL(fileURLWithPath: plan.sourceURL.path, isDirectory: false).standardizedFileURL
         let sourcePath = normalizedSourceURL.path
-        let outDir = URL(fileURLWithPath: plan.outputDirectory.path, isDirectory: true).standardizedFileURL
-        let fontsDir = outDir.appendingPathComponent("Fonts", isDirectory: true).standardizedFileURL
+        let rootOutDir = URL(fileURLWithPath: plan.outputDirectory.path, isDirectory: true).standardizedFileURL
 
         guard sourcePath.hasPrefix("/"),
               !sourcePath.hasPrefix("-"),
               !sourcePath.hasPrefix("@"),
-              outDir.path.hasPrefix("/") else {
+              rootOutDir.path.hasPrefix("/") else {
             return ResolvedExtractionCommand(
                 arguments: [],
                 outputFiles: [],
@@ -66,6 +93,15 @@ public struct MKVExtractRunner: Sendable {
 
         let baseName = normalizedSourceURL.deletingPathExtension().lastPathComponent
         let behavior = plan.preferences.existingFileBehavior
+
+        // Every output of this source file is written inside `outDir`: the root output directory,
+        // or its sanitized per-file subfolder when `createSubfolderPerFile` is on.
+        let outDir = FilenameFormatter.perFileOutputDirectory(
+            outputDirectory: rootOutDir,
+            baseName: baseName,
+            preferences: plan.preferences
+        )
+        let fontsDir = outDir.appendingPathComponent("Fonts", isDirectory: true).standardizedFileURL
 
         var args: [String] = [sourcePath, "--gui-mode"]
         var outputFiles: [URL] = []
@@ -80,12 +116,22 @@ public struct MKVExtractRunner: Sendable {
                   !name.isEmpty,
                   name != ".",
                   name != "..",
-                  !name.hasPrefix("."),
+                  !FilenameFormatter.hasLeadingDot(name),
                   !name.unicodeScalars.contains("/"),
                   !name.unicodeScalars.contains("\0") else {
                 return false
             }
-            return standardized.deletingLastPathComponent() == expectedDirectory.standardizedFileURL
+            return standardized.deletingLastPathComponent().standardizedFileURL.path
+                == expectedDirectory.standardizedFileURL.path
+        }
+
+        guard outDir.path == rootOutDir.path || isContained(outDir, in: rootOutDir) else {
+            return ResolvedExtractionCommand(
+                arguments: [],
+                outputFiles: [],
+                skippedFiles: [],
+                requiresFontsSubfolder: false
+            )
         }
 
         func resolveTarget(_ targetURL: URL, expectedDirectory: URL) -> URL? {
@@ -121,12 +167,12 @@ public struct MKVExtractRunner: Sendable {
 
         if !validTracks.isEmpty {
             var trackSpecs: [String] = []
-            for track in validTracks {
-                let filename = FilenameFormatter.trackFilename(
-                    baseName: baseName,
-                    track: track,
-                    preferences: plan.preferences
-                )
+            let trackFilenames = disambiguatedTrackFilenames(
+                baseName: baseName,
+                tracks: validTracks,
+                preferences: plan.preferences
+            )
+            for (track, filename) in zip(validTracks, trackFilenames) {
                 let targetURL = FilenameFormatter.containedOutputURL(
                     in: outDir,
                     fileName: filename,
@@ -267,6 +313,42 @@ public struct MKVExtractRunner: Sendable {
         )
     }
 
+    /// Track filenames for `tracks` in order, none sharing a name within this one invocation.
+    /// A track whose name is already taken (compared case-insensitively, as on default APFS)
+    /// is renamed with a `track<id>` disambiguator, then `track<id>_2`, `track<id>_3`, …;
+    /// the first track keeps the plain name, so the result depends only on the input order.
+    static func disambiguatedTrackFilenames(
+        baseName: String,
+        tracks: [MKVTrack],
+        preferences: ExtractionPreferences
+    ) -> [String] {
+        var usedKeys: Set<String> = []
+        var filenames: [String] = []
+        filenames.reserveCapacity(tracks.count)
+
+        for track in tracks {
+            var filename = FilenameFormatter.trackFilename(
+                baseName: baseName,
+                track: track,
+                preferences: preferences
+            )
+            var attempt = 1
+            while usedKeys.contains(filename.lowercased()) {
+                let disambiguator = attempt == 1 ? "track\(track.id)" : "track\(track.id)_\(attempt)"
+                filename = FilenameFormatter.trackFilename(
+                    baseName: baseName,
+                    track: track,
+                    preferences: preferences,
+                    disambiguator: disambiguator
+                )
+                attempt += 1
+            }
+            usedKeys.insert(filename.lowercased())
+            filenames.append(filename)
+        }
+        return filenames
+    }
+
     /// Builds a single multi-mode `mkvextract <sourcePath> --gui-mode ...` argument array for one file.
     public static func buildArguments(
         for plan: ExtractionPlan,
@@ -339,6 +421,30 @@ public struct MKVExtractRunner: Sendable {
         }.joined(separator: " ")
     }
 
+    /// Copy-pasteable command line for zsh/bash (display and clipboard only; never executed).
+    /// Every token outside the safe set `[A-Za-z0-9_@%+,./:-]` is wrapped in POSIX single quotes,
+    /// with each embedded `'` written as `'\''`, so spaces, brackets, quotes, `$()`, backticks,
+    /// semicolons, globs, `~`, leading `=`, newlines, and Unicode all paste as literal text.
+    public static func shellEscapedCommand(executablePath: String, arguments: [String]) -> String {
+        ([executablePath] + arguments).map(shellEscaped).joined(separator: " ")
+    }
+
+    private static func shellEscaped(_ token: String) -> String {
+        if !token.isEmpty, token.unicodeScalars.allSatisfy(isShellSafe) {
+            return token
+        }
+        return "'" + token.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func isShellSafe(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar {
+        case "a"..."z", "A"..."Z", "0"..."9", "_", "@", "%", "+", ",", ".", "/", ":", "-":
+            true
+        default:
+            false
+        }
+    }
+
     /// Executes a single-file multi-mode extraction plan, respecting `existingFileBehavior`.
     /// Callers can supply a pre-resolved `ResolvedExtractionCommand` to avoid redundant filesystem `stat()` calls and TOCTOU.
     public func extract(
@@ -366,12 +472,8 @@ public struct MKVExtractRunner: Sendable {
             withIntermediateDirectories: true
         )
 
-        if resolved.requiresFontsSubfolder {
-            let fontsDir = normalizedOutDir.appendingPathComponent("Fonts", isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: fontsDir,
-                withIntermediateDirectories: true
-            )
+        for directory in resolved.requiredDirectories {
+            try Self.createContainedDirectory(directory, within: normalizedOutDir)
         }
 
         let diagnostics = OSAllocatedUnfairLock(initialState: Diagnostics())
@@ -399,6 +501,29 @@ public struct MKVExtractRunner: Sendable {
             warnings: collected.finalizedWarnings(),
             errors: collected.finalizedErrors()
         )
+    }
+
+    /// Creates `directory` (per-file subfolder, `Fonts/`) one level at a time below `root`, re-checking
+    /// each level after creation so a pre-existing symlink (e.g. one planted by an archive next to the
+    /// MKV) cannot redirect output outside `root`.
+    private static func createContainedDirectory(_ directory: URL, within root: URL) throws {
+        let rootComponents = root.standardizedFileURL.pathComponents
+        let directoryComponents = directory.standardizedFileURL.pathComponents
+        guard directoryComponents.starts(with: rootComponents) else {
+            throw MKVExtractRunnerError.outputDirectoryEscapesContainment(path: directory.path)
+        }
+
+        let resolvedRoot = root.resolvingSymlinksInPath().path
+        let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+        var current = root.standardizedFileURL
+        for component in directoryComponents.dropFirst(rootComponents.count) {
+            current = current.appendingPathComponent(component, isDirectory: true)
+            try FileManager.default.createDirectory(at: current, withIntermediateDirectories: true)
+            let resolvedCurrent = current.resolvingSymlinksInPath().path
+            guard resolvedCurrent.hasPrefix(rootPrefix) else {
+                throw MKVExtractRunnerError.outputDirectoryEscapesContainment(path: current.path)
+            }
+        }
     }
 
     private struct Diagnostics: Sendable {

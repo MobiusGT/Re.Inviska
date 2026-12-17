@@ -217,7 +217,9 @@ struct MKVExtractRunnerTests {
             chapterFormat: .xml,
             extractAttachmentsToFontsFolder: true,
             languageCodeFormat: .iso639_2,
-            includeTrackNameInFilenames: false
+            includeTrackNameInFilenames: false,
+            // The muxed track is forced; pin v1.0.0 naming (v1.1.0 defaults append `.forced`).
+            appendForcedTag: false
         )
 
         let inspector = MKVMergeInspector()
@@ -560,5 +562,328 @@ private final class LockedLines: Sendable {
 
     func snapshot() -> [String] {
         storage.withLock { $0 }
+    }
+}
+
+// MARK: - v1.1.0 Filename Engine & Copyable Command (pure, parallel-safe)
+
+/// Pure `resolvePlan` / `shellEscapedCommand` tests: no processes, no shared state, so this suite
+/// runs in parallel (unlike `MKVExtractRunnerTests`, which serializes its ProcessRunner tests).
+@Suite("MKVExtractRunner v1.1.0 filename engine & copyable command")
+struct ParallelMKVExtractRunnerTests {
+    private static let outDir = URL(fileURLWithPath: "/Out", isDirectory: true)
+
+    private static func subtitle(
+        _ id: Int,
+        language: String = "eng",
+        name: String? = nil,
+        forced: Bool = false
+    ) -> MKVTrack {
+        MKVTrack(
+            id: id,
+            type: .subtitles,
+            typeIndex: id,
+            codec: "SubRip/SRT",
+            codecID: "S_TEXT/UTF8",
+            trackName: name,
+            language: language,
+            isForced: forced,
+            isSelected: true
+        )
+    }
+
+    private static func plan(
+        source: String = "/Videos/Episode_01.mkv",
+        tracks: [MKVTrack],
+        attachments: [MKVAttachment] = [],
+        allMetadata: Bool = false,
+        preferences: ExtractionPreferences
+    ) -> ExtractionPlan {
+        ExtractionPlan(
+            sourceURL: URL(fileURLWithPath: source),
+            outputDirectory: outDir,
+            selectedTracks: tracks,
+            extractTimecodes: allMetadata,
+            extractCues: allMetadata,
+            extractChapters: allMetadata,
+            extractTags: allMetadata,
+            extractCuesheet: allMetadata,
+            selectedAttachments: attachments,
+            preferences: preferences
+        )
+    }
+
+    // MARK: Per-file subfolder
+
+    struct SubfolderCase: Sendable, CustomTestStringConvertible {
+        let subfolder: Bool
+        let fonts: Bool
+        let fileDir: String
+        let fontDir: String
+        let requiredDirectories: [String]
+        var testDescription: String { "subfolder=\(subfolder) fonts=\(fonts)" }
+    }
+
+    @Test(
+        "Routes every output into <outputDir>/<baseName>/ (and its Fonts/) only when enabled",
+        arguments: [
+            SubfolderCase(subfolder: true, fonts: true, fileDir: "/Out/Episode_01", fontDir: "/Out/Episode_01/Fonts",
+                          requiredDirectories: ["/Out/Episode_01", "/Out/Episode_01/Fonts"]),
+            SubfolderCase(subfolder: true, fonts: false, fileDir: "/Out/Episode_01", fontDir: "/Out/Episode_01",
+                          requiredDirectories: ["/Out/Episode_01"]),
+            SubfolderCase(subfolder: false, fonts: true, fileDir: "/Out", fontDir: "/Out/Fonts",
+                          requiredDirectories: ["/Out", "/Out/Fonts"]),
+            SubfolderCase(subfolder: false, fonts: false, fileDir: "/Out", fontDir: "/Out",
+                          requiredDirectories: ["/Out"])
+        ]
+    )
+    func perFileSubfolderRouting(testCase: SubfolderCase) {
+        let prefs = ExtractionPreferences(
+            extractAttachmentsToFontsFolder: testCase.fonts,
+            createSubfolderPerFile: testCase.subfolder
+        )
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(
+                tracks: [Self.subtitle(3)],
+                attachments: [MKVAttachment(id: 1, fileName: "Roboto.ttf", isSelected: true)],
+                allMetadata: true,
+                preferences: prefs
+            ),
+            fileExists: { _ in false }
+        )
+
+        let dir = testCase.fileDir
+        #expect(resolved.arguments == [
+            "/Videos/Episode_01.mkv",
+            "--gui-mode",
+            "tracks", "3:\(dir)/Episode_01_track3.eng.srt",
+            "timestamps_v2", "3:\(dir)/Episode_01_track3_timestamps.txt",
+            "cues", "3:\(dir)/Episode_01_track3_cues.cue",
+            "chapters", "\(dir)/Episode_01_chapters.xml",
+            "tags", "\(dir)/Episode_01_tags.xml",
+            "cuesheet", "\(dir)/Episode_01_cuesheet.cue",
+            "attachments", "1:\(testCase.fontDir)/Roboto.ttf"
+        ])
+        #expect(resolved.requiresFontsSubfolder == testCase.fonts)
+        #expect(resolved.requiredDirectories.map(\.path) == testCase.requiredDirectories)
+    }
+
+    @Test(
+        "Crafted source and attachment names never escape the per-file subfolder",
+        arguments: [
+            ("/Videos/.zshrc.mkv", "_zshrc"),
+            ("/Videos/.\u{034F}zshrc.mkv", "_\u{034F}zshrc"),
+            ("/Videos/..hidden.mkv", "_hidden"),
+            ("/Videos/Show: S01\u{034F}:E01.mkv", "Show_ S01\u{034F}_E01"),
+            ("/Videos/..\u{0301}:..:escape.mkv", "_\u{0301}_.._escape"),
+            ("/Videos/a\\..\\b.mkv", "a_.._b"),
+            ("/Videos/[字幕] 進撃の巨人 (2026).mkv", "[字幕] 進撃の巨人 (2026)")
+        ]
+    )
+    func subfolderContainment(source: String, expectedFolder: String) throws {
+        let prefs = ExtractionPreferences(
+            extractAttachmentsToFontsFolder: true,
+            createSubfolderPerFile: true,
+            filenameStyle: .mediaServer
+        )
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(
+                source: source,
+                tracks: [Self.subtitle(3, name: "../../.ssh/x", forced: true)],
+                attachments: [MKVAttachment(id: 1, fileName: "../../.zshrc", isSelected: true)],
+                allMetadata: true,
+                preferences: prefs
+            ),
+            fileExists: { _ in false }
+        )
+
+        try #require(resolved.hasWork)
+        let fileDir = "/Out/\(expectedFolder)"
+        #expect(resolved.outputFiles.count == 7)
+        for output in resolved.outputFiles {
+            let parent = output.deletingLastPathComponent().path
+            #expect(parent == fileDir || parent == "\(fileDir)/Fonts", "\(output.path) escaped \(fileDir)")
+            #expect(output.lastPathComponent.unicodeScalars.first != ".")
+            #expect(!output.pathComponents.contains(".."))
+        }
+        #expect(resolved.arguments.contains("1:\(fileDir)/Fonts/__.._.zshrc"))
+        #expect(!resolved.arguments.contains { $0.contains("/../") })
+    }
+
+    @Test(
+        "extract() creates the per-file subfolder level by level and refuses a planted symlink",
+        arguments: [false, true]
+    )
+    func extractDirectoryContainment(plantSymlink: Bool) async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("reinviska-subfolder-\(UUID().uuidString)", isDirectory: true)
+        let outDir = workDir.appendingPathComponent("out", isDirectory: true)
+        let decoyDir = workDir.appendingPathComponent("elsewhere", isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: decoyDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        if plantSymlink {
+            try fm.createSymbolicLink(at: outDir.appendingPathComponent("Episode_01"), withDestinationURL: decoyDir)
+        }
+
+        let plan = ExtractionPlan(
+            sourceURL: workDir.appendingPathComponent("Episode_01.mkv"),
+            outputDirectory: outDir,
+            selectedTracks: [],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: false,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [MKVAttachment(id: 1, fileName: "Roboto.ttf", isSelected: true)],
+            preferences: ExtractionPreferences(extractAttachmentsToFontsFolder: true, createSubfolderPerFile: true)
+        )
+
+        // A missing executable fails at launch, after directory setup and before any process exists.
+        let missingTool = workDir.appendingPathComponent("missing-mkvextract")
+        let error = await #expect(throws: (any Error).self) {
+            _ = try await MKVExtractRunner().extract(plan: plan, mkvextractURL: missingTool) { _ in }
+        }
+
+        let escape = error as? MKVExtractRunnerError
+        let fontsCreatedInDecoy = fm.fileExists(atPath: decoyDir.appendingPathComponent("Fonts").path)
+        if plantSymlink {
+            #expect(escape == .outputDirectoryEscapesContainment(path: outDir.appendingPathComponent("Episode_01").standardizedFileURL.path))
+            #expect(!fontsCreatedInDecoy)
+        } else {
+            #expect(escape == nil)
+            var isDirectory: ObjCBool = false
+            let fontsPath = outDir.appendingPathComponent("Episode_01/Fonts").path
+            #expect(fm.fileExists(atPath: fontsPath, isDirectory: &isDirectory) && isDirectory.boolValue)
+        }
+    }
+
+    // MARK: Media-server duplicate disambiguation
+
+    @Test(
+        ".mediaServer disambiguates in-file duplicates deterministically under every collision policy",
+        arguments: ExistingFileBehavior.allCases
+    )
+    func mediaServerDuplicateDisambiguation(behavior: ExistingFileBehavior) {
+        let opus = MKVTrack(
+            id: 2, type: .audio, typeIndex: 1, codec: "Opus", codecID: "A_OPUS",
+            language: "eng", isSelected: true
+        )
+        let tracks = [
+            opus,
+            Self.subtitle(3),
+            Self.subtitle(4),
+            Self.subtitle(5, forced: true),
+            Self.subtitle(6, language: "jpn"),
+            Self.subtitle(7)
+        ]
+        let prefs = ExtractionPreferences(existingFileBehavior: behavior, filenameStyle: .mediaServer)
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: tracks, preferences: prefs),
+            fileExists: { _ in false }
+        )
+
+        #expect(resolved.arguments == [
+            "/Videos/Episode_01.mkv",
+            "--gui-mode",
+            "tracks",
+            "2:/Out/Episode_01.eng.opus",
+            "3:/Out/Episode_01.eng.srt",
+            "4:/Out/Episode_01_track4.eng.srt",
+            "5:/Out/Episode_01.eng.forced.srt",
+            "6:/Out/Episode_01.jpn.srt",
+            "7:/Out/Episode_01_track7.eng.srt"
+        ])
+        #expect(resolved.skippedFiles.isEmpty)
+        #expect(Set(resolved.outputFiles.map { $0.path.lowercased() }).count == tracks.count)
+    }
+
+    @Test(
+        "Disambiguation is case-insensitive and survives track names that mimic the disambiguator",
+        arguments: [
+            (
+                [subtitle(3, name: "Signs"), subtitle(4, name: "SIGNS")],
+                ["3:/Out/Episode_01_Signs.eng.srt", "4:/Out/Episode_01_SIGNS_track4.eng.srt"]
+            ),
+            (
+                [subtitle(3, name: "track4"), subtitle(5), subtitle(4)],
+                [
+                    "3:/Out/Episode_01_track4.eng.srt",
+                    "5:/Out/Episode_01.eng.srt",
+                    "4:/Out/Episode_01_track4_2.eng.srt"
+                ]
+            )
+        ]
+    )
+    func disambiguationEdgeCases(tracks: [MKVTrack], expectedSpecs: [String]) {
+        let prefs = ExtractionPreferences(includeTrackNameInFilenames: true, filenameStyle: .mediaServer)
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: tracks, preferences: prefs),
+            fileExists: { _ in false }
+        )
+        #expect(Array(resolved.arguments.dropFirst(3)) == expectedSpecs)
+    }
+
+    @Test(".inviskaClassic keeps v1.0.0 names for the same duplicate tracks")
+    func classicStyleUnchanged() {
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [Self.subtitle(3), Self.subtitle(4)], preferences: ExtractionPreferences()),
+            fileExists: { _ in false }
+        )
+        #expect(Array(resolved.arguments.dropFirst(3)) == [
+            "3:/Out/Episode_01_track3.eng.srt",
+            "4:/Out/Episode_01_track4.eng.srt"
+        ])
+    }
+
+    // MARK: Copyable command
+
+    @Test(
+        "shellEscapedCommand single-quotes every token a shell would interpret",
+        arguments: [
+            ("/Videos/Episode_01.mkv", "/Videos/Episode_01.mkv"),
+            ("--gui-mode", "--gui-mode"),
+            ("3:/Out/Episode_01_track3.eng.forced.srt", "3:/Out/Episode_01_track3.eng.forced.srt"),
+            ("/Out/My Movie.mkv", "'/Out/My Movie.mkv'"),
+            ("/Out/Director's Cut.mkv", "'/Out/Director'\\''s Cut.mkv'"),
+            ("'", "''\\'''"),
+            ("/Out/The \"Best\" Cut.mkv", "'/Out/The \"Best\" Cut.mkv'"),
+            ("/Out/$(whoami).mkv", "'/Out/$(whoami).mkv'"),
+            ("/Out/`id`.mkv", "'/Out/`id`.mkv'"),
+            ("/Out/a; rm -rf ~.mkv", "'/Out/a; rm -rf ~.mkv'"),
+            ("/Out/[SubGroup] *?.mkv", "'/Out/[SubGroup] *?.mkv'"),
+            ("/Out/進撃の巨人 Café.mkv", "'/Out/進撃の巨人 Café.mkv'"),
+            ("=ls", "'=ls'"),
+            ("line1\nline2", "'line1\nline2'"),
+            ("", "''")
+        ]
+    )
+    func shellEscaping(argument: String, expected: String) {
+        #expect(
+            MKVExtractRunner.shellEscapedCommand(executablePath: "/opt/homebrew/bin/mkvextract", arguments: [argument])
+                == "/opt/homebrew/bin/mkvextract \(expected)"
+        )
+    }
+
+    @Test("shellEscapedCommand quotes the executable path and joins a full resolved command")
+    func shellEscapedFullCommand() throws {
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(
+                source: "/Videos/Director's Cut $(id).mkv",
+                tracks: [Self.subtitle(3, forced: true)],
+                preferences: ExtractionPreferences()
+            ),
+            fileExists: { _ in false }
+        )
+        try #require(resolved.hasWork)
+        let command = MKVExtractRunner.shellEscapedCommand(
+            executablePath: "/Applications/MKV Tools/mkvextract",
+            arguments: resolved.arguments
+        )
+        #expect(command == """
+        '/Applications/MKV Tools/mkvextract' '/Videos/Director'\\''s Cut $(id).mkv' --gui-mode tracks \
+        '3:/Out/Director'\\''s Cut $(id)_track3.eng.forced.srt'
+        """)
     }
 }

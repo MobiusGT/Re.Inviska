@@ -1,0 +1,42 @@
+# Re:Inviska File Map
+
+`Layer → File Path → Key Symbols / Responsibilities`. Paths are repo-relative. Keep this file at about 50 lines.
+
+| Layer | File Path | Key Symbols / Responsibilities |
+|-------|-----------|--------------------------------|
+| App | `Sources/ReInviska/ReInviskaApp.swift` | `ReInviskaApp` scenes (main window, Settings), `ReInviskaAppDelegate` (open-file events, quit → `terminateAllActiveProcesses`), `AboutWindowController` |
+| App | `Sources/ReInviska/ReInviskaCommands.swift` | `ReInviskaCommands`: menu bar commands driven by `MenuState` |
+| Model | `Sources/ReInviskaCore/Models/Preferences.swift` | `AppConstants`, `ExtractionPreferences` (lenient `Codable`, `load(from:)` / `persist(to:)`), `UserDefaultsKey`, `FilenameStyle`, `AppAppearance`, `AppAccentColor`, `ChapterFormat`, `LanguageCodeFormat`, `ExistingFileBehavior`, `SettingsTab` |
+| Model | `Sources/ReInviskaCore/Models/MKVModels.swift` | `MKVFile`, `MKVTrack` (`isForced`, `language`, `languageIETF`), `MKVAttachment`, `MKVTrackType`, `TriStateSelection` |
+| Model | `Sources/ReInviskaCore/Models/ExtractionModels.swift` | `ExtractionPlan`, `MKVExtractGUIMessage`, `ExtractionFileOutcome`, `LogEntry` / `LogLevel`, `BatchRunState` |
+| Model | `Sources/ReInviskaCore/Models/BatchExtractModels.swift` | `BatchExtractKey`, `BatchExtractItem`: Batch Extract column rows |
+| Model | `Sources/ReInviskaCore/Models/FilesListRow.swift` | `FilesListRow` / `FilesListRowID`: flattened Files List rows |
+| Model | `Sources/ReInviskaCore/Models/ToolStatusModels.swift` | `ToolSource`, `ToolInstallState`, `ToolDiscoveryResult`, `InstallerProgress` |
+| Service | `Sources/ReInviskaCore/Services/FilenameFormatter.swift` | `trackFilename(…disambiguator:)`, `previewTrackFilename(preferences:)`, `perFileOutputDirectory`, `sanitize`, `safeBaseName`, `hasLeadingDot`, `containedOutputURL`, `attachmentOutputURL`, `uniqueOutputURL` |
+| Service | `Sources/ReInviskaCore/Services/MKVExtractRunner.swift` | `resolvePlan` → `ResolvedExtractionCommand` (`requiredDirectories`), in-file track disambiguation, `extract` (contained dir creation), `parseGUILine`, `evaluateOutcome`, `shellEscapedCommand`, `displayCommandString`, `MKVExtractRunnerError` |
+| Service | `Sources/ReInviskaCore/Services/MKVMergeInspector.swift` | `MKVMergeInspector`: `mkvmerge -J` parsing, `normalizedLocalPath` (`-`/`@` rejection), `fetchPrettyJSON` |
+| Service | `Sources/ReInviskaCore/Services/ProcessRunner.swift` | `ProcessRunner.runStreaming` / `runAndCapture` (argument arrays, SIGTERM → SIGKILL, byte/line caps), `terminateAllActiveProcesses` |
+| Service | `Sources/ReInviskaCore/Services/ToolDiscoveryService.swift` | `ToolDiscoveryService`, `ToolDiscoveryConfiguration`: managed / custom / Homebrew `mkvmerge` + `mkvextract` lookup |
+| Service | `Sources/ReInviskaCore/Services/MKVToolNixInstallerService.swift` | Official DMG download, SHA-256 + Developer ID / `spctl` verification, `hdiutil` mount, managed install |
+| Service | `Sources/ReInviskaCore/Services/CodecExtensionMapper.swift` | `CodecExtensionMapper.fileExtension(for:)`: codec ID → output extension |
+| Service | `Sources/ReInviskaCore/Services/GzipDecompressor.swift` | `GzipDecompressor` (`Compression`): `latest-release.xml.gz` |
+| Service | `Sources/ReInviskaCore/Services/SemanticVersion.swift` | `SemanticVersion`: version parsing and comparison |
+| ViewModel | `Sources/ReInviskaCore/ViewModels/AppViewModel.swift` | `AppViewModel` (`@MainActor @Observable`): files, selection, preferences persistence, `buildExtractionPlans`, `beginExtraction`; `ExtractionMessageCoalescer` |
+| ViewModel | `Sources/ReInviskaCore/ViewModels/MenuState.swift` | `MenuState`: menu enablement snapshot |
+| View | `Sources/ReInviskaCore/Views/MainWindowView.swift` | `MainWindowView`: split layout, toolbar, output folder, Extract button |
+| View | `Sources/ReInviskaCore/Views/FilesListView.swift` | `FilesListView` + row views, `validatedDroppedFileURL` (drop validation) |
+| View | `Sources/ReInviskaCore/Views/BatchExtractColumnView.swift` | `BatchExtractColumnView`: per-type/language tri-state batch toggles |
+| View | `Sources/ReInviskaCore/Views/ExtractionProgressSheet.swift`, `ExtractionLogView.swift` | Batch progress sheet; bounded extraction log |
+| View | `Sources/ReInviskaCore/Views/JSONInspectorSheet.swift`, `AboutView.swift` | On-demand `mkvmerge -J` viewer; About panel |
+| View | `Sources/ReInviskaCore/Views/Settings/*.swift` | `SettingsView`, `PreferencesSettingsView`, `CommandLineToolsSettingsView` |
+| View | `Sources/ReInviskaCore/Views/Components/*.swift` | `TriStateCheckbox`, `NoInitialFocusModifier` |
+| Test | `Tests/ReInviskaCoreTests/FilenameFormatterTests.swift` | Naming, sanitization, containment; nested v1.1.0 suites: preferences compatibility, `.forced` × styles, per-file subfolder |
+| Test | `Tests/ReInviskaCoreTests/MKVExtractRunnerTests.swift` | `MKVExtractRunnerTests` (`.serialized`: process + e2e), `ParallelMKVExtractRunnerTests` (pure `resolvePlan`, disambiguation, `shellEscapedCommand`, symlink containment) |
+| Test | `Tests/ReInviskaCoreTests/AppViewModelTests.swift` | View-model flows with isolated `UserDefaults(suiteName:)` |
+| Test | `Tests/ReInviskaCoreTests/MKVMergeInspectorTests.swift`, `CodecExtensionMapperTests.swift` | `mkvmerge -J` parsing; codec → extension table |
+| Test | `Tests/ReInviskaCoreTests/MKVToolNixInstallerServiceTests.swift`, `ToolDiscoveryServiceTests.swift` | Installer checksum/signature/mount; tool discovery |
+| Script | `scripts/package-dmg.sh` | Release build → `dist/Re.Inviska.app` (Info.plist, ad-hoc sign) → `Re.Inviska-arm64.dmg` + `.sha256` |
+| Script | `scripts/generate-icon.swift` | App icon renderer (teal `#5E9A8E` on dark) |
+| CI | `.github/workflows/ci.yml` | Push/PR: `swift test`, package, four verification checks |
+| CI | `.github/workflows/release.yml` | Release build + GitHub Release (`workflow_dispatch`; also `v*` tags until migration) |
+| Docs | `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/screenshots/` | Agent contract, Claude entry point, user docs, README images |

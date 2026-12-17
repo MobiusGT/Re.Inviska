@@ -113,7 +113,7 @@ jobs:
           [[ "$arch_info" == *arm64* && "$arch_info" != *x86_64* ]]
           codesign --verify --deep --strict dist/Re.Inviska.app
           hdiutil verify dist/Re.Inviska-arm64.dmg
-          shasum -a 256 -c dist/Re.Inviska-arm64.dmg.sha256
+          (cd dist && shasum -a 256 -c Re.Inviska-arm64.dmg.sha256)
           [[ "$(plutil -extract CFBundleShortVersionString raw -o - dist/Re.Inviska.app/Contents/Info.plist)" == "$RELEASE_VERSION" ]]
           [[ "$(plutil -extract CFBundleVersion raw -o - dist/Re.Inviska.app/Contents/Info.plist)" == "$RELEASE_VERSION" ]]
 

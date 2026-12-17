@@ -238,7 +238,8 @@ diskutil eject "$VERIFY_DEVICE" >/dev/null
 # ---- Checksum and publish ----
 echo "==> Generating SHA-256 checksum..."
 DMG_HASH="$(shasum -a 256 "$STAGED_DMG_PATH" | awk '{print $1}')"
-printf '%s  dist/%s\n' "$DMG_HASH" "$DMG_NAME" >"$STAGED_SHA_PATH"
+# Record the bare DMG name so downloaders can run `shasum -a 256 -c` next to the DMG (e.g. in ~/Downloads).
+printf '%s  %s\n' "$DMG_HASH" "$DMG_NAME" >"$STAGED_SHA_PATH"
 
 echo "==> Publishing verified artifacts to $DIST_DIR..."
 mkdir -p "$DIST_DIR"
@@ -247,7 +248,7 @@ mv "$STAGED_APP_BUNDLE" "$APP_BUNDLE"
 mv -f "$STAGED_DMG_PATH" "$DMG_PATH"
 mv -f "$STAGED_SHA_PATH" "$SHA_PATH"
 
-(cd "$ROOT_DIR" && shasum -a 256 -c "dist/$DMG_NAME.sha256")
+(cd "$DIST_DIR" && shasum -a 256 -c "$DMG_NAME.sha256")
 
 echo "==> Done! Packaged ${DISPLAY_NAME} v${APP_VERSION}:"
 echo "    App:    $APP_BUNDLE"

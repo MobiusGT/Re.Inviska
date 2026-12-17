@@ -1,8 +1,7 @@
 <p align="center">
-  <img src="docs/icon.png" alt="Re:Inviska App Icon" width="256" height="256">
+  <img src="docs/Banner.png" alt="Re:Inviska Banner">
 </p>
 
-<h1 align="center">Re:Inviska</h1>
 
 <p align="center">
   <a href="https://github.com/MobiusGT/Re.Inviska/releases/latest"><img src="https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white" alt="macOS 26+"></a>

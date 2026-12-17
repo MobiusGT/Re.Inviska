@@ -62,10 +62,16 @@ struct ReInviskaApp: App {
     @NSApplicationDelegateAdaptor(ReInviskaAppDelegate.self) private var appDelegate
     @State private var model: AppViewModel
     @ObservedObject private var menuState: MenuState
+    private let demoOptions: DemoLaunchOptions
 
     init() {
+        // `--demo-mode` swaps in the deterministic, offline README screenshot fixture.
+        let demoOptions = DemoLaunchOptions()
         let menuState = MenuState()
-        let viewModel = AppViewModel(menuState: menuState)
+        let viewModel = demoOptions.isDemoMode
+            ? DemoSnapshotData.makeDemoViewModel(menuState: menuState)
+            : AppViewModel(menuState: menuState)
+        self.demoOptions = demoOptions
         _model = State(initialValue: viewModel)
         _menuState = ObservedObject(wrappedValue: menuState)
     }
@@ -73,8 +79,13 @@ struct ReInviskaApp: App {
     var body: some Scene {
         Window(AppConstants.appDisplayName, id: "main") {
             MainWindowView(model: model)
+                .reInviskaTheme(model)
+                .modifier(DemoSettingsLauncher(model: model, tab: demoOptions.settingsTab))
                 .onAppear {
-                    appDelegate.attach(viewModel: model)
+                    // The demo ignores Finder open events so no real file joins the fixture.
+                    if !demoOptions.isDemoMode {
+                        appDelegate.attach(viewModel: model)
+                    }
                 }
         }
         .defaultSize(width: 960, height: 620)
@@ -91,12 +102,30 @@ struct ReInviskaApp: App {
 
         Settings {
             SettingsView(model: model)
+                .reInviskaTheme(model)
         }
         .windowResizability(.contentSize)
     }
 
     private func openAboutPanel() {
-        AboutWindowController.shared.show()
+        AboutWindowController.shared.show(model: model)
+    }
+}
+
+/// `--demo-mode --demo-settings[=<tab>]`: opens Settings at the requested tab once the main window is up.
+private struct DemoSettingsLauncher: ViewModifier {
+    let model: AppViewModel
+    let tab: SettingsTab?
+    @Environment(\.openSettings) private var openSettings
+
+    func body(content: Content) -> some View {
+        content.task {
+            guard let tab else { return }
+            model.selectedSettingsTab = tab
+            // Let the main window finish ordering in first so window stacking is reproducible.
+            try? await Task.sleep(for: .milliseconds(300))
+            openSettings()
+        }
     }
 }
 
@@ -105,14 +134,14 @@ private final class AboutWindowController {
     static let shared = AboutWindowController()
     private var window: NSWindow?
 
-    func show() {
+    func show(model: AppViewModel) {
         if let window {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
-        let hosting = NSHostingController(rootView: AboutView())
+        let hosting = NSHostingController(rootView: AboutView(model: model).reInviskaTheme(model))
         let panel = NSWindow(contentViewController: hosting)
         panel.title = "About \(AppConstants.appDisplayName)"
         panel.styleMask = [.titled, .closable]

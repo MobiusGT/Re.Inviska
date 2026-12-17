@@ -25,26 +25,26 @@ public struct BatchExtractColumnView: View {
                     } else {
                         ScrollView(.vertical) {
                             VStack(alignment: .leading, spacing: 4) {
+                                if showsLanguageFlagSection {
+                                    BatchSectionHeader(title: "By Track Number")
+                                }
+
                                 ForEach(model.batchExtractItems) { item in
-                                    HStack(spacing: 6) {
-                                        TriStateCheckbox(
-                                            state: item.selectionState,
-                                            accessibilityLabel: item.title
-                                        ) {
-                                            model.toggleBatchItem(item.key)
-                                        }
-                                        .frame(width: 16, height: 16)
-
-                                        Text(item.title)
-                                            .font(.body)
-                                            .lineLimit(1)
-
-                                        Spacer(minLength: 4)
-                                    }
-                                    .padding(.vertical, 2)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
+                                    BatchToggleRow(title: item.title, state: item.selectionState) {
                                         model.toggleBatchItem(item.key)
+                                    }
+                                }
+
+                                if showsLanguageFlagSection {
+                                    Divider()
+                                        .padding(.vertical, 4)
+
+                                    BatchSectionHeader(title: "By Language & Flag")
+
+                                    ForEach(model.batchLanguageFlagItems) { item in
+                                        BatchToggleRow(title: item.title, state: item.selectionState) {
+                                            model.toggleBatchLanguageFlagItem(item.key)
+                                        }
                                     }
                                 }
                             }
@@ -98,5 +98,45 @@ public struct BatchExtractColumnView: View {
             .padding(.top, 2)
         }
         .frame(width: 240)
+    }
+
+    private var showsLanguageFlagSection: Bool {
+        !model.batchLanguageFlagItems.isEmpty
+    }
+}
+
+/// Small secondary label separating the positional and language/flag Batch Extract lists.
+private struct BatchSectionHeader: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.top, 2)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// One tri-state Batch Extract row; clicking the title toggles it like the checkbox.
+private struct BatchToggleRow: View {
+    let title: String
+    let state: TriStateSelection
+    let onToggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TriStateCheckbox(state: state, accessibilityLabel: title, onToggle: onToggle)
+                .frame(width: 16, height: 16)
+
+            Text(title)
+                .font(.body)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onToggle)
     }
 }

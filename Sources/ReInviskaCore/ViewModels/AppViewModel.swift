@@ -137,6 +137,8 @@ public final class AppViewModel {
     @ObservationIgnored internal var filesMutationCount: Int = 0
     @ObservationIgnored private var queuedOpenURLs: [URL] = []
     @ObservationIgnored private var didFinishInitialToolCheck: Bool = false
+    /// `true` for the deterministic `--demo-mode` fixture (`DemoSnapshotData`); see `enterDemoSnapshotMode()`.
+    @ObservationIgnored public private(set) var isDemoSnapshotMode: Bool = false
 
     // MARK: - Init
 
@@ -274,6 +276,7 @@ public final class AppViewModel {
     }
 
     public func refreshToolStatus(checkLatestOnline: Bool) async {
+        guard !isDemoSnapshotMode else { return }
         let customDir: URL? = customToolsDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? nil
             : URL(fileURLWithPath: customToolsDirectoryPath, isDirectory: true)
@@ -358,7 +361,7 @@ public final class AppViewModel {
     }
 
     public func installOrUpdateOfficialTools() {
-        guard !installerProgress.isActive, !isInstallingViaHomebrew else { return }
+        guard !isDemoSnapshotMode, !installerProgress.isActive, !isInstallingViaHomebrew else { return }
         lastUpdateCheckError = nil
 
         activeInstallTask = Task { [weak self] in
@@ -388,7 +391,7 @@ public final class AppViewModel {
     }
 
     public func installOrUpdateViaHomebrew() {
-        guard !installerProgress.isActive, !isInstallingViaHomebrew else { return }
+        guard !isDemoSnapshotMode, !installerProgress.isActive, !isInstallingViaHomebrew else { return }
         isInstallingViaHomebrew = true
         lastUpdateCheckError = nil
         installerProgress = InstallerProgress(stage: .installing)
@@ -1487,6 +1490,14 @@ public final class AppViewModel {
             || attachmentsSelected > 0
 
         return BatchSummary(items: items, languageFlagItems: languageFlagItems, hasAnyChecked: hasAny)
+    }
+
+    // MARK: - Demo Snapshot Mode
+
+    /// Marks this model as the `--demo-mode` fixture: tool discovery, MKVToolNix version checks, and
+    /// installer actions become no-ops, so the seeded `toolDiscovery` stays fixed and nothing reaches the network.
+    public func enterDemoSnapshotMode() {
+        isDemoSnapshotMode = true
     }
 
     // MARK: - Task Tracking & Persistence Helpers

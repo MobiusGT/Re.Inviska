@@ -64,26 +64,29 @@ public struct ExtractionLogView: View {
                     .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
             )
 
-            HStack {
-                Button("Copy All") {
-                    let fullText = model.logs.map(format).joined(separator: "\n")
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(fullText, forType: .string)
-                }
-                .disabled(model.logs.isEmpty)
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Copy All") {
+                        Pasteboard.copy(model.logs.map(format).joined(separator: "\n"))
+                    }
+                    .disabled(model.logs.isEmpty)
 
-                Button("Clear Log") {
-                    model.clearLogs()
-                }
-                .disabled(model.logs.isEmpty)
+                    CopyCommandButton(command: model.lastExecutedCommand)
 
-                Spacer()
+                    Button("Clear Log") {
+                        model.clearLogs()
+                    }
+                    .disabled(model.logs.isEmpty)
 
-                Button("Done") {
-                    dismiss()
+                    Spacer()
+
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .buttonStyle(.glassProminent)
+                    .keyboardShortcut(.defaultAction)
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.glass)
             }
         }
         .padding(20)
@@ -116,6 +119,54 @@ public struct ExtractionLogView: View {
         case .info: .primary
         case .warning: .orange
         case .error: .red
+        }
+    }
+}
+
+// MARK: - Copy Command
+
+enum Pasteboard {
+    @MainActor
+    static func copy(_ string: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+    }
+}
+
+/// Copies a shell-escaped `mkvextract` command (display/clipboard only, never executed) and shows
+/// "Copied" for about 1.5 s. Disabled while `command` is `nil`.
+struct CopyCommandButton: View {
+    let command: String?
+    @State private var copyCount = 0
+    @State private var isShowingConfirmation = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            guard let command else { return }
+            Pasteboard.copy(command)
+            copyCount += 1
+            AccessibilityNotification.Announcement("Command copied").post()
+        } label: {
+            // The hidden widest label keeps the button from resizing when its title flips.
+            ZStack {
+                Label("Copy Command", systemImage: "doc.on.doc").hidden()
+                Label(
+                    isShowingConfirmation ? "Copied" : "Copy Command",
+                    systemImage: isShowingConfirmation ? "checkmark" : "doc.on.doc"
+                )
+                .contentTransition(.symbolEffect(.replace))
+            }
+        }
+        .disabled(command == nil)
+        .help(command == nil ? "No mkvextract command has run yet" : "Copy the last mkvextract command line")
+        .animation(ThemeMotion.valueChange(reduceMotion: reduceMotion), value: isShowingConfirmation)
+        .task(id: copyCount) {
+            guard copyCount > 0 else { return }
+            isShowingConfirmation = true
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            isShowingConfirmation = false
         }
     }
 }

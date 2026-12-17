@@ -73,7 +73,8 @@ Guidance for coding agents working on **Re:Inviska**, a native macOS front end f
   Developer ID signature (TeamIdentifier / `spctl`), and rejects ad-hoc signed bundles.
 - **Process lifecycle:** cancellation is SIGTERM → SIGKILL; `ProcessRunner.terminateAllActiveProcesses` runs on quit.
   Captured output, diagnostics, and logs stay bounded (byte, line, and entry caps).
-- **Network:** only `mkvtoolnix.download` and `github.com/MobiusGT/Re.Inviska` (app update check). No telemetry,
+- **Network:** only `mkvtoolnix.download`, `api.github.com/repos/MobiusGT/Re.Inviska` (app update check: `releases/latest`),
+  and `github.com/MobiusGT/Re.Inviska` (release pages opened in the browser). `--demo-mode` makes no network calls. No telemetry,
   analytics, or user data leaves the machine.
 
 ## Build, Test & Packaging Commands

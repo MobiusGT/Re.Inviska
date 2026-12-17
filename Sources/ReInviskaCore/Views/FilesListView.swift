@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 public struct FilesListView: View {
     @Bindable var model: AppViewModel
     @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isListFocused: Bool
     @State private var isDropTargeted = false
 
@@ -59,35 +60,18 @@ public struct FilesListView: View {
                         }
                         .defaultScrollAnchor(.topLeading)
                     }
-                    if isDropTargeted {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.accentColor.opacity(0.08))
-                            .allowsHitTesting(false)
-
-                        if !model.files.isEmpty {
-                            VStack {
-                                Spacer()
-                                Label("Drop MKV files or folders to add", systemImage: "plus.circle.fill")
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(.regularMaterial, in: Capsule())
-                                    .padding(.bottom, 14)
-                            }
-                            .frame(width: geometry.size.width, height: geometry.size.height)
-                            .allowsHitTesting(false)
-                        }
-                    }
+                    dropTargetOverlay(size: geometry.size)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(
-                        isDropTargeted ? Color.accentColor : Color(nsColor: .separatorColor),
+                        isDropTargeted ? AnyShapeStyle(.tint) : AnyShapeStyle(Color(nsColor: .separatorColor)),
                         lineWidth: isDropTargeted ? 2 : 1
                     )
-            )
+                    .animation(ThemeMotion.dropHover(reduceMotion: reduceMotion), value: isDropTargeted)
+            }
             .focusable()
             .focused($isListFocused)
             .focusEffectDisabled()
@@ -109,6 +93,37 @@ public struct FilesListView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Drag-hover tint plus a floating Liquid Glass pill over the (still crisp, opaque) list content.
+    /// The animation is scoped to this overlay so list rows never animate with the hover state.
+    private func dropTargetOverlay(size: CGSize) -> some View {
+        ZStack(alignment: .bottom) {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(.tint.opacity(0.08))
+                    .transition(.opacity)
+
+                if !model.files.isEmpty {
+                    Label("Drop MKV files or folders to add", systemImage: "plus.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.bottom, 14)
+                        .transition(reduceMotion ? .identity : .move(edge: .bottom))
+                }
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .allowsHitTesting(false)
+        .animation(ThemeMotion.dropHover(reduceMotion: reduceMotion), value: isDropTargeted)
+    }
+
+    private func toggleExpanded(fileID: UUID) {
+        withAnimation(ThemeMotion.disclosure(reduceMotion: reduceMotion)) {
+            model.toggleFileExpanded(id: fileID)
+        }
     }
 
     private var emptyStateView: some View {
@@ -142,7 +157,7 @@ public struct FilesListView: View {
                 isSelected: isSelected,
                 multiSelectedCount: multiSelectedCount,
                 appearsActive: appearsActive,
-                onToggleExpanded: { model.toggleFileExpanded(id: fileID) },
+                onToggleExpanded: { toggleExpanded(fileID: fileID) },
                 onSingleTap: { extending, range in
                     isListFocused = true
                     model.selectFile(id: fileID, extendingSelection: extending, rangeSelection: range)
@@ -150,12 +165,13 @@ public struct FilesListView: View {
                 onDoubleTap: {
                     isListFocused = true
                     model.selectFile(id: fileID, extendingSelection: false, rangeSelection: false)
-                    model.toggleFileExpanded(id: fileID)
+                    toggleExpanded(fileID: fileID)
                 },
                 onRemoveSingle: { model.removeFile(id: fileID) },
                 onRemoveSelected: { model.removeSelectedFiles() },
                 onRevealInFinder: { model.revealFileInFinder(id: fileID) },
-                onShowJSON: { model.presentJSONInspector(forFileID: fileID) }
+                onShowJSON: { model.presentJSONInspector(forFileID: fileID) },
+                copyableCommand: { model.copyableCommand(for: fileID) }
             )
             .equatable()
 
@@ -201,7 +217,11 @@ public struct FilesListView: View {
                 count: count,
                 isExpanded: isExpanded,
                 selectionState: selectionState,
-                onToggleExpanded: { model.toggleAttachmentsExpanded(id: fileID) },
+                onToggleExpanded: {
+                    withAnimation(ThemeMotion.disclosure(reduceMotion: reduceMotion)) {
+                        model.toggleAttachmentsExpanded(id: fileID)
+                    }
+                },
                 onToggleAll: { model.toggleAllAttachments(fileID: fileID) }
             )
             .equatable()
@@ -293,6 +313,8 @@ private struct FileHeaderRowView: View, Equatable {
     let onRemoveSelected: () -> Void
     let onRevealInFinder: () -> Void
     let onShowJSON: () -> Void
+    /// Resolved only inside the context menu item, so the row itself never observes extraction state.
+    let copyableCommand: () -> String?
 
     nonisolated static func == (lhs: FileHeaderRowView, rhs: FileHeaderRowView) -> Bool {
         lhs.fileName == rhs.fileName
@@ -304,10 +326,10 @@ private struct FileHeaderRowView: View, Equatable {
     }
 
     var body: some View {
-        let selectionFill: Color = if isSelected {
-            appearsActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.14)
+        let selectionFill: AnyShapeStyle = if isSelected {
+            appearsActive ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(Color.secondary.opacity(0.14))
         } else {
-            .clear
+            AnyShapeStyle(Color.clear)
         }
 
         HStack(spacing: 6) {
@@ -366,7 +388,24 @@ private struct FileHeaderRowView: View, Equatable {
             Button("Show mkvmerge JSON", systemImage: "curlybraces") {
                 onShowJSON()
             }
+            CopyCommandMenuItem(copyableCommand: copyableCommand)
         }
+    }
+}
+
+/// "Copy mkvextract Command" context menu item. Its own view, so resolving the command (and the
+/// observation it registers) stays out of the Equatable row's body.
+private struct CopyCommandMenuItem: View {
+    let copyableCommand: () -> String?
+
+    var body: some View {
+        Button("Copy mkvextract Command", systemImage: "terminal") {
+            // Re-resolve on click so the copied command reflects the current checks and preferences.
+            if let command = copyableCommand() {
+                Pasteboard.copy(command)
+            }
+        }
+        .disabled(copyableCommand() == nil)
     }
 }
 

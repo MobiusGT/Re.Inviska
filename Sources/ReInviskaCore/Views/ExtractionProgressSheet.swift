@@ -4,6 +4,7 @@ import SwiftUI
 public struct ExtractionProgressSheet: View {
     @Bindable var model: AppViewModel
     @State private var isLogExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(model: AppViewModel) {
         self.model = model
@@ -50,29 +51,34 @@ public struct ExtractionProgressSheet: View {
                     .padding(.top, 6)
             }
 
-            HStack {
-                Button("Copy Log") {
-                    copyLogToPasteboard()
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Copy Log") {
+                        copyLogToPasteboard()
+                    }
+                    .disabled(model.logs.isEmpty)
+
+                    CopyCommandButton(command: model.lastExecutedCommand)
+
+                    Spacer()
+
+                    if model.isExtracting {
+                        Button("Cancel", role: .cancel) {
+                            model.cancelExtraction()
+                        }
+                    } else {
+                        Button("Reveal in Finder") {
+                            model.revealLastOutputInFinder()
+                        }
+
+                        Button("Done") {
+                            model.dismissProgressSheet()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .keyboardShortcut(.defaultAction)
+                    }
                 }
-                .disabled(model.logs.isEmpty)
-
-                Spacer()
-
-                if model.isExtracting {
-                    Button("Cancel", role: .cancel) {
-                        model.cancelExtraction()
-                    }
-                } else {
-                    Button("Reveal in Finder") {
-                        model.revealLastOutputInFinder()
-                    }
-
-                    Button("Done") {
-                        model.dismissProgressSheet()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                }
+                .buttonStyle(.glass)
             }
         }
         .padding(20)
@@ -91,7 +97,9 @@ public struct ExtractionProgressSheet: View {
         HStack(spacing: 10) {
             Image(systemName: statusSymbolName)
                 .font(.title2)
-                .foregroundStyle(statusColor)
+                .foregroundStyle(statusStyle)
+                .contentTransition(.symbolEffect(.replace))
+                .symbolEffect(.pulse, isActive: model.isExtracting && !reduceMotion)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(statusTitle)
@@ -150,18 +158,18 @@ public struct ExtractionProgressSheet: View {
         }
     }
 
-    private var statusColor: Color {
+    private var statusStyle: AnyShapeStyle {
         switch model.batchRunState {
         case .idle, .running:
-            return .accentColor
+            return AnyShapeStyle(.tint)
         case .completed:
-            return .green
+            return AnyShapeStyle(.green)
         case .completedWithWarnings:
-            return .orange
+            return AnyShapeStyle(.orange)
         case .failed:
-            return .red
+            return AnyShapeStyle(.red)
         case .cancelled:
-            return .secondary
+            return AnyShapeStyle(.secondary)
         }
     }
 
@@ -215,8 +223,6 @@ public struct ExtractionProgressSheet: View {
     }
 
     private func copyLogToPasteboard() {
-        let text = model.logs.map(formattedLogLine).joined(separator: "\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        Pasteboard.copy(model.logs.map(formattedLogLine).joined(separator: "\n"))
     }
 }

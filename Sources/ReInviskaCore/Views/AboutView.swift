@@ -2,14 +2,19 @@ import AppKit
 import SwiftUI
 
 public struct AboutView: View {
-    public init() {}
+    let model: AppViewModel
 
-    private var shortVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    public init(model: AppViewModel) {
+        self.model = model
     }
 
-    private var buildVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? shortVersion
+    /// `CFBundleVersion`, shown only when it adds information beyond the marketing version.
+    private var buildSuffix: String {
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty, build != model.currentAppVersion else {
+            return ""
+        }
+        return " (Build \(build))"
     }
 
     public var body: some View {
@@ -17,14 +22,16 @@ public struct AboutView: View {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .frame(width: 84, height: 84)
+                .accessibilityHidden(true)
 
             Text(AppConstants.appDisplayName)
                 .font(.title2.weight(.bold))
 
-            Text("Version \(shortVersion) (Build \(buildVersion)) · Apple Silicon")
+            Text("Version \(model.currentAppVersion)\(buildSuffix) · Apple Silicon")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+                .textSelection(.enabled)
 
             Text("A native macOS 26 SwiftUI Matroska extractor inspired by Inviska MKV Extract v11, with modern codec support and the built-in MKVToolNix Installer.")
                 .font(.subheadline)
@@ -32,6 +39,18 @@ public struct AboutView: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 8)
+
+            Divider()
+                .padding(.vertical, 4)
+
+            VStack(spacing: 10) {
+                AppUpdateStatusLabel(model: model)
+                    .multilineTextAlignment(.center)
+                    .frame(minHeight: 34)
+
+                AppUpdateActionButtons(model: model)
+                    .controlSize(.small)
+            }
 
             Divider()
                 .padding(.vertical, 4)

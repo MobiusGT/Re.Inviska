@@ -18,7 +18,7 @@ public struct SettingsView: View {
             }
             .tag(SettingsTab.commandLineTools)
 
-            tabContainer(height: 555) {
+            tabContainer(height: 680) {
                 PreferencesSettingsView(model: model)
             }
             .tabItem {
@@ -58,5 +58,105 @@ public struct SettingsView: View {
             .background(Color(nsColor: .controlBackgroundColor))
         }
         .frame(width: 600, height: height)
+    }
+}
+
+// MARK: - App Updates (shared by Preferences and About)
+
+/// Current Re:Inviska update-check state as an icon + one-line message.
+struct AppUpdateStatusLabel: View {
+    let model: AppViewModel
+
+    var body: some View {
+        Label {
+            Text(message)
+                .foregroundStyle(isFailure ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: symbolName)
+                .foregroundStyle(symbolStyle)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .font(.callout)
+    }
+
+    private var isFailure: Bool {
+        if case .failed = model.appUpdateStatus { true } else { false }
+    }
+
+    private var message: String {
+        switch model.appUpdateStatus {
+        case .idle:
+            if let update = model.availableAppUpdate {
+                return "Version \(update.versionString) is available."
+            }
+            return "Not checked yet."
+        case .checking:
+            return "Checking GitHub Releases…"
+        case .upToDate(let latestVersion):
+            return "\(AppConstants.appDisplayName) is up to date (latest release \(latestVersion))."
+        case .updateAvailable(let release):
+            return "Version \(release.versionString) is available."
+        case .failed(let errorMessage):
+            return errorMessage
+        }
+    }
+
+    private var symbolName: String {
+        switch model.appUpdateStatus {
+        case .idle:
+            model.availableAppUpdate == nil ? "clock" : "arrow.down.circle.fill"
+        case .checking:
+            "arrow.triangle.2.circlepath"
+        case .upToDate:
+            "checkmark.circle.fill"
+        case .updateAvailable:
+            "arrow.down.circle.fill"
+        case .failed:
+            "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var symbolStyle: AnyShapeStyle {
+        switch model.appUpdateStatus {
+        case .idle:
+            model.availableAppUpdate == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint)
+        case .checking:
+            AnyShapeStyle(.secondary)
+        case .upToDate:
+            AnyShapeStyle(.green)
+        case .updateAvailable:
+            AnyShapeStyle(.tint)
+        case .failed:
+            AnyShapeStyle(.orange)
+        }
+    }
+}
+
+/// "Check for App Updates" (spinner while checking) and, when a newer release is known, "Download Update…".
+struct AppUpdateActionButtons: View {
+    let model: AppViewModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button("Check for App Updates") {
+                Task { await model.checkForAppUpdates(manual: true) }
+            }
+            .disabled(model.isCheckingForAppUpdates)
+
+            if model.isCheckingForAppUpdates {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Checking for updates")
+            }
+
+            if model.availableAppUpdate != nil {
+                Button("Download Update…") {
+                    model.openAppUpdateReleasePage()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
     }
 }

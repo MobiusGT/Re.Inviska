@@ -5,13 +5,16 @@ import Foundation
 /// - `--demo-mode`: replace the live view model with `DemoSnapshotData.makeDemoViewModel()`.
 /// - `--demo-settings[=<tab>]` (only with `--demo-mode`): also open Settings on launch, at
 ///   `preferences` (default) or `commandLineTools` (`SettingsTab` raw values).
+/// - `--demo-scroll-bottom` (only with `--demo-mode`): show the bottom of Preferences.
 public struct DemoLaunchOptions: Equatable, Sendable {
     public static let demoModeArgument = "--demo-mode"
     public static let demoSettingsArgument = "--demo-settings"
+    public static let demoScrollBottomArgument = "--demo-scroll-bottom"
 
     public let isDemoMode: Bool
     /// Settings tab to open on launch; always `nil` outside demo mode.
     public let settingsTab: SettingsTab?
+    public let scrollSettingsToBottom: Bool
 
     public init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         let isDemoMode = arguments.contains(Self.demoModeArgument)
@@ -28,6 +31,7 @@ public struct DemoLaunchOptions: Equatable, Sendable {
         }
         self.isDemoMode = isDemoMode
         self.settingsTab = tab
+        self.scrollSettingsToBottom = isDemoMode && arguments.contains(Self.demoScrollBottomArgument)
     }
 }
 
@@ -272,7 +276,7 @@ private struct DemoReleaseTransport: AppUpdateTransport {
 /// `UserDefaults` that keeps values in memory only: the demo never reads the user's real preferences
 /// and never writes a plist. Foundation's typed accessors (`bool(forKey:)`, `string(forKey:)`,
 /// `set(_:forKey:)` overloads) route through the three primitives overridden here.
-private final class InMemoryUserDefaults: UserDefaults, @unchecked Sendable {
+final class InMemoryUserDefaults: UserDefaults, @unchecked Sendable {
     private static let suiteName = DemoSnapshotData.userDefaultsSuiteName
 
     private let lock = NSLock()
@@ -287,7 +291,7 @@ private final class InMemoryUserDefaults: UserDefaults, @unchecked Sendable {
         return defaults
     }
 
-    private init?(inMemorySuite suiteName: String) {
+    init?(inMemorySuite suiteName: String) {
         super.init(suiteName: suiteName)
     }
 

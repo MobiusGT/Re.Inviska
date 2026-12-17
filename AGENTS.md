@@ -54,7 +54,7 @@ Guidance for coding agents working on **Re:Inviska**, a native macOS front end f
   on pictures); keep its constants in sync with the settings.
 - **Screenshots:** `docs/screenshots/` holds only dark-mode 2x window captures (`main-dark.png`, `preferences-dark.png`,
   `tools-dark.png`) of `dist/Re.Inviska.app` launched with `--demo-mode [--demo-settings=<tab>]
-  -ApplePersistenceIgnoreState YES` (fixed mock files/tracks, no real user paths or media), taken by window ID
+  -ApplePersistenceIgnoreState YES` (add `--demo-scroll-bottom` for `--demo-settings=preferences`) using fixed mock files/tracks, no real user paths or media, taken by window ID
   (`screencapture -o -l`), never hand-edited. `docs/app-icon.png` is `icon_256x256@2x.png` from `generate-icon.swift`.
 
 ## Security Invariants

@@ -92,14 +92,14 @@ struct DemoSnapshotDataTests {
     }
 
     @Test("Demo preferences stay in memory and never reach a persistent domain")
-    func demoDoesNotPersistPreferences() throws {
+    func demoDoesNotPersistPreferences() {
         let model = DemoSnapshotData.makeDemoViewModel()
         model.preferences.filenameStyle = .mediaServer
         #expect(model.preferences.filenameStyle == .mediaServer)
 
-        let suite = try #require(UserDefaults(suiteName: DemoSnapshotData.userDefaultsSuiteName))
-        #expect(suite.object(forKey: UserDefaultsKey.filenameStyle) == nil)
-        #expect(suite.object(forKey: UserDefaultsKey.outputDirectoryPath) == nil)
+        let domain = UserDefaults.standard.persistentDomain(forName: DemoSnapshotData.userDefaultsSuiteName)
+        #expect(domain?[UserDefaultsKey.filenameStyle] == nil)
+        #expect(domain?[UserDefaultsKey.outputDirectoryPath] == nil)
         #expect(UserDefaults.standard.string(forKey: UserDefaultsKey.outputDirectoryPath) != DemoSnapshotData.outputDirectoryPath)
     }
 
@@ -122,6 +122,17 @@ struct DemoSnapshotDataTests {
         let options = DemoLaunchOptions(arguments: testCase.arguments)
         #expect(options.isDemoMode == testCase.isDemoMode)
         #expect(options.settingsTab == testCase.settingsTab)
+    }
+
+    @Test("--demo-scroll-bottom only takes effect in demo mode", arguments: [
+        (["ReInviska", "--demo-scroll-bottom"], false),
+        (["ReInviska", "--demo-mode", "--demo-settings=preferences"], false),
+        (["ReInviska", "--demo-mode", "--demo-scroll-bottom"], true),
+        (["ReInviska", "--demo-mode", "--demo-settings=preferences", "--demo-scroll-bottom"], true)
+    ])
+    func scrollSettingsToBottom(arguments: [String], expected: Bool) {
+        let options = DemoLaunchOptions(arguments: arguments)
+        #expect(options.scrollSettingsToBottom == expected)
     }
 
     @Test("Appearance and accent map to SwiftUI values; teal is #5E9A8E")

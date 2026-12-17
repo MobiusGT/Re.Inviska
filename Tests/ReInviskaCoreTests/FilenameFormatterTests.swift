@@ -451,9 +451,9 @@ extension FilenameFormatterTests {
             ]
         )
         func userDefaultsCompatibility(testCase: LegacyDefaultsCase) throws {
-            let suiteName = "com.mobiusgt.reinviska.tests.\(UUID().uuidString)"
-            let defaults = try #require(UserDefaults(suiteName: suiteName))
-            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let defaults = scratch.defaults
 
             for (key, value) in testCase.stored {
                 defaults.set(value, forKey: key)

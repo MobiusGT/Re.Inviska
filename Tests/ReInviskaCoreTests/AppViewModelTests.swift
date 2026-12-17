@@ -6,16 +6,11 @@ import Testing
 @Suite("AppViewModel")
 @MainActor
 struct AppViewModelTests {
-    private func makeIsolatedDefaults() -> UserDefaults {
-        let suiteName = "com.mobiusgt.reinviska.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        return defaults
-    }
-
     @Test("Batch Extract dynamically reflects union of loaded files and live-syncs selections")
-    func batchExtractLiveSync() {
-        let vm = AppViewModel(userDefaults: makeIsolatedDefaults())
+    func batchExtractLiveSync() throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let vm = AppViewModel(userDefaults: scratch.defaults)
         vm.toolDiscovery = ToolDiscoveryResult(
             mkvmergeURL: URL(fileURLWithPath: "/usr/local/bin/mkvmerge"),
             mkvextractURL: URL(fileURLWithPath: "/usr/local/bin/mkvextract"),
@@ -88,8 +83,10 @@ struct AppViewModelTests {
     }
 
     @Test("Tri-state Attachments row toggles all children and shows mixed on partial selection")
-    func triStateAttachments() {
-        let vm = AppViewModel(userDefaults: makeIsolatedDefaults())
+    func triStateAttachments() throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let vm = AppViewModel(userDefaults: scratch.defaults)
         let file = MKVFile(
             url: URL(fileURLWithPath: "/Videos/Anime.mkv"),
             attachments: [
@@ -154,10 +151,10 @@ struct AppViewModelTests {
     }
 
     @Test("Multi-file selection, range selection, Delete removal, and existingFileBehavior persistence")
-    func selectionAndPreferencePersistence() {
-        let suiteName = "com.mobiusgt.reinviska.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+    func selectionAndPreferencePersistence() throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let defaults = scratch.defaults
 
         let vm = AppViewModel(userDefaults: defaults)
         vm.preferences.existingFileBehavior = .skip
@@ -188,8 +185,10 @@ struct AppViewModelTests {
     }
 
     @Test("Batched Batch Extract toggling and expand/collapse perform single-assignment updates across 200 files x 50 attachments")
-    func batchedLargeBatchExtractAndExpansion() {
-        let vm = AppViewModel(userDefaults: makeIsolatedDefaults())
+    func batchedLargeBatchExtractAndExpansion() throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let vm = AppViewModel(userDefaults: scratch.defaults)
 
         // Construct 200 MKVs x 50 attachments = 10,000 attachments
         let largeFiles: [MKVFile] = (1...200).map { fileIdx in
@@ -261,12 +260,14 @@ struct AppViewModelTests {
     }
 
     @Test("Default preferences enable Fonts subfolder and Auto-rename collision policy")
-    func defaultPreferences() {
+    func defaultPreferences() throws {
         let prefs = ExtractionPreferences()
         #expect(prefs.extractAttachmentsToFontsFolder == true)
         #expect(prefs.existingFileBehavior == .autoRename)
 
-        let vm = AppViewModel(userDefaults: makeIsolatedDefaults())
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let vm = AppViewModel(userDefaults: scratch.defaults)
         #expect(vm.preferences.extractAttachmentsToFontsFolder == true)
         #expect(vm.preferences.existingFileBehavior == .autoRename)
     }
@@ -324,7 +325,9 @@ struct AppViewModelTests {
             try Data("dummy".utf8).write(to: url)
         }
 
-        let vm = AppViewModel(userDefaults: makeIsolatedDefaults())
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let vm = AppViewModel(userDefaults: scratch.defaults)
         vm.outputDirectoryPath = tempDir.appendingPathComponent("out", isDirectory: true).path
         vm.toolDiscovery = ToolDiscoveryResult(
             mkvmergeURL: mockMerge,
@@ -421,15 +424,14 @@ struct AppViewModelTests {
 
 // MARK: - v1.1.0 (Milestone 1B) Parallel-Safe Suites
 
-/// One `UserDefaults(suiteName:)` domain per test; call `tearDown()` in a `defer`.
+/// Keep writes in memory because removing a persistent domain can leave an empty plist on macOS.
 struct IsolatedTestDefaults {
     let suiteName: String
     let defaults: UserDefaults
 
     init() throws {
         suiteName = "com.mobiusgt.reinviska.tests.\(UUID().uuidString)"
-        defaults = try #require(UserDefaults(suiteName: suiteName))
-        defaults.removePersistentDomain(forName: suiteName)
+        defaults = try #require(InMemoryUserDefaults(inMemorySuite: suiteName))
     }
 
     func tearDown() {

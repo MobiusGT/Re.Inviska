@@ -102,7 +102,7 @@ struct ReInviskaApp: App {
         }
 
         Settings {
-            SettingsView(model: model)
+            SettingsView(model: model, scrollSettingsToBottom: demoOptions.scrollSettingsToBottom)
                 .reInviskaTheme(model)
         }
         .windowResizability(.contentSize)

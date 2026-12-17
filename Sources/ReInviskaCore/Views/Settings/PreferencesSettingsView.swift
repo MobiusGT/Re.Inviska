@@ -2,9 +2,11 @@ import SwiftUI
 
 public struct PreferencesSettingsView: View {
     @Bindable var model: AppViewModel
+    private let scrollSettingsToBottom: Bool
 
-    public init(model: AppViewModel) {
+    public init(model: AppViewModel, scrollSettingsToBottom: Bool = false) {
         self.model = model
+        self.scrollSettingsToBottom = scrollSettingsToBottom
     }
 
     public var body: some View {
@@ -135,6 +137,8 @@ public struct PreferencesSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        // Anchor the grouped form's scroll view so the bottom margin below the footer is visible too.
+        .defaultScrollAnchor(scrollSettingsToBottom ? .bottom : nil, for: .initialOffset)
     }
 }
 

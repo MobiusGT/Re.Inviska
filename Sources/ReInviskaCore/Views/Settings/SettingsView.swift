@@ -2,9 +2,11 @@ import SwiftUI
 
 public struct SettingsView: View {
     @Bindable var model: AppViewModel
+    private let scrollSettingsToBottom: Bool
 
-    public init(model: AppViewModel) {
+    public init(model: AppViewModel, scrollSettingsToBottom: Bool = false) {
         self.model = model
+        self.scrollSettingsToBottom = scrollSettingsToBottom
     }
 
     public var body: some View {
@@ -19,7 +21,7 @@ public struct SettingsView: View {
             .tag(SettingsTab.commandLineTools)
 
             tabContainer(height: 680) {
-                PreferencesSettingsView(model: model)
+                PreferencesSettingsView(model: model, scrollSettingsToBottom: scrollSettingsToBottom)
             }
             .tabItem {
                 Label(SettingsTab.preferences.title, systemImage: SettingsTab.preferences.systemImage)

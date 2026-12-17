@@ -217,6 +217,8 @@ hdiutil verify "$STAGED_DMG_PATH"
 echo "==> Verifying DMG contents (read-only mount)..."
 VERIFY_MOUNT="$TMP_WORK/verify-mount"
 ATTACH_PLIST="$TMP_WORK/verify-attach.plist"
+# macOS 26 `diskutil image attach` exits 64 when the mount point is missing; only later releases create it.
+mkdir -p "$VERIFY_MOUNT"
 diskutil image attach --plist --readOnly --nobrowse --mountPoint "$VERIFY_MOUNT" "$STAGED_DMG_PATH" >"$ATTACH_PLIST"
 VERIFY_DEVICE="$(plist_value system-entities.0.dev-entry "$ATTACH_PLIST")"
 

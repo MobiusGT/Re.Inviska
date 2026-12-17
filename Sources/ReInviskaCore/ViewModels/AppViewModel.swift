@@ -10,21 +10,8 @@ public final class AppViewModel {
     public static let maxLogEntriesTarget: Int = 2_000
     public static let maxLogEntriesTrimThreshold: Int = 2_500
     public static let maxLogMessageLength: Int = 4_096
-
-    // MARK: - Persistent Keys
-
-    private enum DefaultsKey {
-        static let autoExpandFiles = "preferences.autoExpandFiles"
-        static let rememberOutputDirectory = "preferences.rememberOutputDirectory"
-        static let detectTagsAndCuesheets = "preferences.detectTagsAndCuesheets"
-        static let chapterFormat = "preferences.chapterFormat"
-        static let extractAttachmentsToFontsFolder = "preferences.extractAttachmentsToFontsFolder"
-        static let existingFileBehavior = "preferences.existingFileBehavior"
-        static let languageCodeFormat = "preferences.languageCodeFormat"
-        static let includeTrackNameInFilenames = "preferences.includeTrackNameInFilenames"
-        static let outputDirectoryPath = "state.outputDirectoryPath"
-        static let customToolsDirectoryPath = "tools.customDirectoryPath"
-    }
+    /// Minimum spacing between automatic launch-time app update checks.
+    public static let appUpdateCheckInterval: TimeInterval = 24 * 60 * 60
 
     // MARK: - Observable State
 
@@ -35,6 +22,9 @@ public final class AppViewModel {
     }
 
     public private(set) var batchExtractItems: [BatchExtractItem] = []
+    /// Language (`Audio: eng`, `Subtitles: jpn`) and flag (`Default Audio`, `Default Subtitles`,
+    /// `Forced Subtitles`) rows, computed in the same pass as `batchExtractItems`.
+    public private(set) var batchLanguageFlagItems: [BatchLanguageFlagItem] = []
     public private(set) var hasAnyCheckedItem: Bool = false
     public private(set) var visibleFilesListRows: [FilesListRow] = []
 
@@ -44,7 +34,7 @@ public final class AppViewModel {
     public var outputDirectoryPath: String = "" {
         didSet {
             if preferences.rememberOutputDirectory {
-                userDefaults.set(outputDirectoryPath, forKey: DefaultsKey.outputDirectoryPath)
+                userDefaults.set(outputDirectoryPath, forKey: UserDefaultsKey.outputDirectoryPath)
             }
         }
     }
@@ -56,9 +46,9 @@ public final class AppViewModel {
         didSet {
             persistPreferences()
             if !preferences.rememberOutputDirectory {
-                userDefaults.removeObject(forKey: DefaultsKey.outputDirectoryPath)
+                userDefaults.removeObject(forKey: UserDefaultsKey.outputDirectoryPath)
             } else {
-                userDefaults.set(outputDirectoryPath, forKey: DefaultsKey.outputDirectoryPath)
+                userDefaults.set(outputDirectoryPath, forKey: UserDefaultsKey.outputDirectoryPath)
             }
             if oldValue.detectTagsAndCuesheets != preferences.detectTagsAndCuesheets {
                 rebuildDerivedState(recomputeBatch: true)
@@ -73,9 +63,9 @@ public final class AppViewModel {
     public var customToolsDirectoryPath: String = "" {
         didSet {
             if customToolsDirectoryPath.isEmpty {
-                userDefaults.removeObject(forKey: DefaultsKey.customToolsDirectoryPath)
+                userDefaults.removeObject(forKey: UserDefaultsKey.customToolsDirectoryPath)
             } else {
-                userDefaults.set(customToolsDirectoryPath, forKey: DefaultsKey.customToolsDirectoryPath)
+                userDefaults.set(customToolsDirectoryPath, forKey: UserDefaultsKey.customToolsDirectoryPath)
             }
         }
     }
@@ -120,12 +110,25 @@ public final class AppViewModel {
     }
     public var alertErrorMessage: String?
 
+    /// Shell-escaped `mkvextract` command line most recently launched (or about to launch) by `beginExtraction()`.
+    public private(set) var lastExecutedCommand: String?
+
+    // Re:Inviska app update state (GitHub Releases)
+    public private(set) var appUpdateStatus: AppUpdateCheckStatus = .idle
+    /// Newest release reported by the last successful check when it is newer than `currentAppVersion`.
+    /// Kept across a later failed check; cleared when a check reports up to date.
+    public private(set) var availableAppUpdate: AppRelease?
+    public private(set) var lastAppUpdateCheckDate: Date?
+    public private(set) var dismissedAppUpdateVersion: String?
+
     @ObservationIgnored public let menuState: MenuState
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let inspector: MKVMergeInspector
     @ObservationIgnored private let extractor: MKVExtractRunner
     @ObservationIgnored private let discoveryService: ToolDiscoveryService
     @ObservationIgnored private let installerService: MKVToolNixInstallerService
+    @ObservationIgnored private let appUpdateService: AppUpdateService
+    @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var activeExtractionTask: Task<Void, Never>?
     @ObservationIgnored private var activeInstallTask: Task<Void, Never>?
     @ObservationIgnored private var activeAuxiliaryTasks: [UUID: Task<Void, Never>] = [:]
@@ -143,7 +146,9 @@ public final class AppViewModel {
         inspector: MKVMergeInspector = MKVMergeInspector(),
         extractor: MKVExtractRunner = MKVExtractRunner(),
         discoveryService: ToolDiscoveryService = ToolDiscoveryService(),
-        installerService: MKVToolNixInstallerService = MKVToolNixInstallerService()
+        installerService: MKVToolNixInstallerService = MKVToolNixInstallerService(),
+        appUpdateService: AppUpdateService = AppUpdateService(),
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.userDefaults = userDefaults
         self.menuState = menuState
@@ -151,15 +156,19 @@ public final class AppViewModel {
         self.extractor = extractor
         self.discoveryService = discoveryService
         self.installerService = installerService
+        self.appUpdateService = appUpdateService
+        self.now = now
 
-        let loadedPrefs = Self.loadPreferences(from: userDefaults)
+        let loadedPrefs = ExtractionPreferences.load(from: userDefaults)
         self.preferences = loadedPrefs
-        self.customToolsDirectoryPath = userDefaults.string(forKey: DefaultsKey.customToolsDirectoryPath) ?? ""
+        self.customToolsDirectoryPath = userDefaults.string(forKey: UserDefaultsKey.customToolsDirectoryPath) ?? ""
         if loadedPrefs.rememberOutputDirectory {
-            self.outputDirectoryPath = userDefaults.string(forKey: DefaultsKey.outputDirectoryPath) ?? ""
+            self.outputDirectoryPath = userDefaults.string(forKey: UserDefaultsKey.outputDirectoryPath) ?? ""
         } else {
             self.outputDirectoryPath = ""
         }
+        self.lastAppUpdateCheckDate = userDefaults.object(forKey: UserDefaultsKey.lastAppUpdateCheckDate) as? Date
+        self.dismissedAppUpdateVersion = userDefaults.string(forKey: UserDefaultsKey.dismissedAppUpdateVersion)
 
         syncMenuState()
     }
@@ -205,6 +214,28 @@ public final class AppViewModel {
         !isExtracting && isToolsReady && hasAnyCheckedItem
     }
 
+    /// Running Re:Inviska version (`CFBundleShortVersionString`, or the injected service version).
+    public var currentAppVersion: String {
+        appUpdateService.currentVersion
+    }
+
+    public var isCheckingForAppUpdates: Bool {
+        appUpdateStatus == .checking
+    }
+
+    public var appUpdateCheckError: String? {
+        if case .failed(let message) = appUpdateStatus { message } else { nil }
+    }
+
+    /// `true` when a newer release is known and the user has not dismissed that version (or a newer one).
+    public var shouldShowAppUpdateBanner: Bool {
+        guard let update = availableAppUpdate else { return false }
+        if let dismissed = dismissedAppUpdateVersion.flatMap(SemanticVersion.init), update.version <= dismissed {
+            return false
+        }
+        return true
+    }
+
     public var overallBatchProgress: Double {
         guard totalFilesInBatch > 0 else { return 0 }
         switch batchRunState {
@@ -219,6 +250,9 @@ public final class AppViewModel {
     // MARK: - Startup & Tool Discovery
 
     public func performStartupChecks() async {
+        trackTask { model in
+            await model.checkForAppUpdatesIfNeeded()
+        }
         await refreshToolStatus(checkLatestOnline: true)
         didFinishInitialToolCheck = true
 
@@ -262,6 +296,65 @@ public final class AppViewModel {
         } catch {
             lastUpdateCheckError = error.localizedDescription
         }
+    }
+
+    // MARK: - Re:Inviska App Updates (GitHub Releases)
+
+    /// Launch-time check: runs only when `preferences.checkForAppUpdatesOnLaunch` is on and the
+    /// last successful check is at least `appUpdateCheckInterval` (24 h) old.
+    public func checkForAppUpdatesIfNeeded() async {
+        await checkForAppUpdates(manual: false)
+    }
+
+    /// `manual: true` (Settings / menu) bypasses the launch preference and the 24-hour throttle.
+    /// A successful check stores its time in `UserDefaultsKey.lastAppUpdateCheckDate`.
+    public func checkForAppUpdates(manual: Bool) async {
+        guard !isCheckingForAppUpdates else { return }
+        if !manual {
+            guard preferences.checkForAppUpdatesOnLaunch, isAppUpdateCheckDue else { return }
+        }
+
+        appUpdateStatus = .checking
+        do {
+            let result = try await appUpdateService.checkForUpdate()
+            let checkedAt = now()
+            lastAppUpdateCheckDate = checkedAt
+            userDefaults.set(checkedAt, forKey: UserDefaultsKey.lastAppUpdateCheckDate)
+            switch result {
+            case .updateAvailable(let release):
+                availableAppUpdate = release
+                appUpdateStatus = .updateAvailable(release)
+            case .upToDate(let latest):
+                availableAppUpdate = nil
+                appUpdateStatus = .upToDate(latestVersion: latest.versionString)
+            }
+        } catch is CancellationError {
+            appUpdateStatus = .idle
+        } catch {
+            appUpdateStatus = Task.isCancelled ? .idle : .failed(error.localizedDescription)
+        }
+    }
+
+    /// Whether the 24-hour launch throttle has elapsed. A stored date in the future (clock change) counts as due.
+    public var isAppUpdateCheckDue: Bool {
+        guard let last = lastAppUpdateCheckDate else { return true }
+        let elapsed = now().timeIntervalSince(last)
+        return elapsed < 0 || elapsed >= Self.appUpdateCheckInterval
+    }
+
+    /// Hides the banner for the currently available version; any newer release shows it again.
+    public func dismissAppUpdateBanner() {
+        guard let update = availableAppUpdate else { return }
+        let version = update.versionString
+        dismissedAppUpdateVersion = version
+        userDefaults.set(version, forKey: UserDefaultsKey.dismissedAppUpdateVersion)
+    }
+
+    /// Opens the available release's GitHub page after re-validating its URL.
+    public func openAppUpdateReleasePage() {
+        guard let url = availableAppUpdate?.releaseURL,
+              AppUpdateService.isAllowedReleasePageURL(url) else { return }
+        NSWorkspace.shared.open(url)
     }
 
     public func installOrUpdateOfficialTools() {
@@ -818,6 +911,31 @@ public final class AppViewModel {
         }
     }
 
+    public func selectionState(for key: BatchLanguageFlagKey) -> TriStateSelection {
+        batchLanguageFlagItems.first(where: { $0.key == key })?.selectionState ?? .off
+    }
+
+    /// Checks every matching audio/subtitle track across all files (or unchecks them when the row is `.on`)
+    /// in one `files` assignment, so positional rows and Files List checkboxes stay in sync.
+    public func toggleBatchLanguageFlagItem(_ key: BatchLanguageFlagKey) {
+        let targetState = selectionState(for: key) != .on
+        var updated = files
+        var changed = false
+
+        for fIdx in updated.indices {
+            for tIdx in updated[fIdx].tracks.indices where key.matches(updated[fIdx].tracks[tIdx]) {
+                if updated[fIdx].tracks[tIdx].isSelected != targetState {
+                    updated[fIdx].tracks[tIdx].isSelected = targetState
+                    changed = true
+                }
+            }
+        }
+
+        if changed {
+            files = updated
+        }
+    }
+
     // MARK: - On-Demand JSON Inspector & Finder Helpers
 
     public func presentJSONInspector(forFileID id: UUID) {
@@ -858,29 +976,52 @@ public final class AppViewModel {
     // MARK: - Extraction Execution
 
     public func buildExtractionPlans() -> [ExtractionPlan] {
-        let trimmedOutputDir = outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let customOutputURL: URL? = trimmedOutputDir.isEmpty
-            ? nil
-            : URL(fileURLWithPath: (trimmedOutputDir as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        let customOutputURL = customOutputDirectoryURL
+        return files.compactMap { makeExtractionPlan(for: $0, customOutputURL: customOutputURL) }
+    }
 
-        return files.compactMap { file in
-            guard file.hasAnySelection(detectTagsAndCuesheets: preferences.detectTagsAndCuesheets) else {
-                return nil
-            }
-            let outputDir = customOutputURL ?? file.sourceDirectory
-            return ExtractionPlan(
-                sourceURL: file.url,
-                outputDirectory: outputDir,
-                selectedTracks: file.selectedTracks,
-                extractTimecodes: extractTimecodes,
-                extractCues: extractCues,
-                extractChapters: file.hasChapters && file.extractChapters,
-                extractTags: file.hasTags && file.extractTags,
-                extractCuesheet: preferences.detectTagsAndCuesheets && file.hasCuesheet && file.extractCuesheet,
-                selectedAttachments: file.selectedAttachments,
-                preferences: preferences
-            )
+    /// Copy-pasteable, shell-escaped `mkvextract` command for `fileID`'s currently checked items, resolved
+    /// with the current preferences, output folder, and `existingFileBehavior` (display/clipboard only).
+    /// `nil` when the file is unknown, nothing is checked, `mkvextract` is unavailable, or every output is skipped.
+    public func copyableCommand(for fileID: UUID) -> String? {
+        guard let mkvextractURL = toolDiscovery.mkvextractURL,
+              let file = files.first(where: { $0.id == fileID }),
+              let plan = makeExtractionPlan(for: file, customOutputURL: customOutputDirectoryURL) else {
+            return nil
         }
+        let resolved = MKVExtractRunner.resolvePlan(plan)
+        guard resolved.hasWork else { return nil }
+        return MKVExtractRunner.shellEscapedCommand(
+            executablePath: mkvextractURL.path,
+            arguments: resolved.arguments
+        )
+    }
+
+    private var customOutputDirectoryURL: URL? {
+        let trimmedOutputDir = outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOutputDir.isEmpty else { return nil }
+        return URL(
+            fileURLWithPath: (trimmedOutputDir as NSString).expandingTildeInPath,
+            isDirectory: true
+        ).standardizedFileURL
+    }
+
+    private func makeExtractionPlan(for file: MKVFile, customOutputURL: URL?) -> ExtractionPlan? {
+        guard file.hasAnySelection(detectTagsAndCuesheets: preferences.detectTagsAndCuesheets) else {
+            return nil
+        }
+        return ExtractionPlan(
+            sourceURL: file.url,
+            outputDirectory: customOutputURL ?? file.sourceDirectory,
+            selectedTracks: file.selectedTracks,
+            extractTimecodes: extractTimecodes,
+            extractCues: extractCues,
+            extractChapters: file.hasChapters && file.extractChapters,
+            extractTags: file.hasTags && file.extractTags,
+            extractCuesheet: preferences.detectTagsAndCuesheets && file.hasCuesheet && file.extractCuesheet,
+            selectedAttachments: file.selectedAttachments,
+            preferences: preferences
+        )
     }
 
     public func beginExtraction() {
@@ -897,6 +1038,7 @@ public final class AppViewModel {
         currentFileProgress = 0
         currentFileName = plans.first?.sourceURL.lastPathComponent ?? ""
         lastOutputDirectories = Array(Set(plans.map(\.outputDirectory)))
+        lastExecutedCommand = nil
 
         appendLog(.info, "Starting batch extraction for \(plans.count) file(s)…")
 
@@ -929,11 +1071,12 @@ public final class AppViewModel {
                 }
 
                 if resolved.hasWork {
-                    let cmdPreview = MKVExtractRunner.displayCommandString(
-                        mkvextractURL: mkvextractURL,
+                    let command = MKVExtractRunner.shellEscapedCommand(
+                        executablePath: mkvextractURL.path,
                         arguments: resolved.arguments
                     )
-                    model.appendLog(.command, cmdPreview)
+                    model.lastExecutedCommand = command
+                    model.appendLog(.command, command)
                 } else {
                     model.appendLog(.info, "All selected outputs already exist for \(sourceName); skipping.")
                 }
@@ -997,6 +1140,9 @@ public final class AppViewModel {
             } else {
                 model.batchRunState = .completed
                 model.hasCompletedExtraction = true
+            }
+            if !wasCancelled {
+                Self.requestDockAttentionIfInactive()
             }
             model.activeExtractionTask = nil
         }
@@ -1087,6 +1233,9 @@ public final class AppViewModel {
         if summary.items != batchExtractItems {
             batchExtractItems = summary.items
         }
+        if summary.languageFlagItems != batchLanguageFlagItems {
+            batchLanguageFlagItems = summary.languageFlagItems
+        }
         if summary.hasAnyChecked != hasAnyCheckedItem {
             hasAnyCheckedItem = summary.hasAnyChecked
         }
@@ -1167,12 +1316,19 @@ public final class AppViewModel {
         return rows
     }
 
-    /// Computes `batchExtractItems` and `hasAnyCheckedItem` in a single linear pass over all files.
+    private struct BatchSummary {
+        var items: [BatchExtractItem] = []
+        var languageFlagItems: [BatchLanguageFlagItem] = []
+        var hasAnyChecked = false
+    }
+
+    /// Computes `batchExtractItems`, `batchLanguageFlagItems`, and `hasAnyCheckedItem` in a single
+    /// linear pass over all files.
     private static func computeBatchSummary(
         files: [MKVFile],
         detectTagsAndCuesheets: Bool
-    ) -> (items: [BatchExtractItem], hasAnyChecked: Bool) {
-        guard !files.isEmpty else { return ([], false) }
+    ) -> BatchSummary {
+        guard !files.isEmpty else { return BatchSummary() }
 
         struct TrackSlot: Hashable {
             let type: MKVTrackType
@@ -1182,6 +1338,8 @@ public final class AppViewModel {
         var trackTotals: [TrackSlot: Int] = [:]
         var trackSelected: [TrackSlot: Int] = [:]
         var maxTrackIndex: [MKVTrackType: Int] = [:]
+        var languageFlagTotals: [BatchLanguageFlagKey: Int] = [:]
+        var languageFlagSelected: [BatchLanguageFlagKey: Int] = [:]
 
         var chaptersTotal = 0
         var chaptersSelected = 0
@@ -1201,6 +1359,12 @@ public final class AppViewModel {
                 }
                 guard track.type == .video || track.type == .audio || track.type == .subtitles else {
                     continue
+                }
+                for key in BatchLanguageFlagKey.keys(matching: track) {
+                    languageFlagTotals[key, default: 0] += 1
+                    if track.isSelected {
+                        languageFlagSelected[key, default: 0] += 1
+                    }
                 }
                 let slot = TrackSlot(type: track.type, index: track.typeIndex)
                 if seenSlotsInFile.insert(slot).inserted {
@@ -1287,13 +1451,42 @@ public final class AppViewModel {
             ))
         }
 
+        // Language rows per type, sorted by code; `und` only when it is the type's sole language.
+        var languageFlagItems: [BatchLanguageFlagItem] = []
+        for trackType in [MKVTrackType.audio, .subtitles] {
+            var codes: [String] = []
+            for key in languageFlagTotals.keys {
+                if case .language(let type, let code) = key, type == trackType {
+                    codes.append(code)
+                }
+            }
+            if codes.contains(where: { $0 != "und" }) {
+                codes.removeAll { $0 == "und" }
+            }
+            for code in codes.sorted() {
+                let key = BatchLanguageFlagKey.language(type: trackType, code: code)
+                languageFlagItems.append(BatchLanguageFlagItem(
+                    key: key,
+                    selectionState: triState(selected: languageFlagSelected[key] ?? 0, total: languageFlagTotals[key] ?? 0)
+                ))
+            }
+        }
+        for key in [BatchLanguageFlagKey.defaultAudio, .defaultSubtitles, .forcedSubtitles] {
+            if let total = languageFlagTotals[key], total > 0 {
+                languageFlagItems.append(BatchLanguageFlagItem(
+                    key: key,
+                    selectionState: triState(selected: languageFlagSelected[key] ?? 0, total: total)
+                ))
+            }
+        }
+
         let hasAny = anyTrackChecked
             || chaptersSelected > 0
             || (detectTagsAndCuesheets && cuesheetSelected > 0)
             || tagsSelected > 0
             || attachmentsSelected > 0
 
-        return (items, hasAny)
+        return BatchSummary(items: items, languageFlagItems: languageFlagItems, hasAnyChecked: hasAny)
     }
 
     // MARK: - Task Tracking & Persistence Helpers
@@ -1324,40 +1517,17 @@ public final class AppViewModel {
         )
     }
 
+    /// Writes every v1.0.0 and v1.1.0 preference through `ExtractionPreferences.persist(to:)`.
     private func persistPreferences() {
-        userDefaults.set(preferences.autoExpandFiles, forKey: DefaultsKey.autoExpandFiles)
-        userDefaults.set(preferences.rememberOutputDirectory, forKey: DefaultsKey.rememberOutputDirectory)
-        userDefaults.set(preferences.detectTagsAndCuesheets, forKey: DefaultsKey.detectTagsAndCuesheets)
-        userDefaults.set(preferences.chapterFormat.rawValue, forKey: DefaultsKey.chapterFormat)
-        userDefaults.set(preferences.extractAttachmentsToFontsFolder, forKey: DefaultsKey.extractAttachmentsToFontsFolder)
-        userDefaults.set(preferences.existingFileBehavior.rawValue, forKey: DefaultsKey.existingFileBehavior)
-        userDefaults.set(preferences.languageCodeFormat.rawValue, forKey: DefaultsKey.languageCodeFormat)
-        userDefaults.set(preferences.includeTrackNameInFilenames, forKey: DefaultsKey.includeTrackNameInFilenames)
+        preferences.persist(to: userDefaults)
     }
 
-    private static func loadPreferences(from defaults: UserDefaults) -> ExtractionPreferences {
-        let autoExpand = defaults.object(forKey: DefaultsKey.autoExpandFiles) as? Bool ?? true
-        let rememberOutput = defaults.object(forKey: DefaultsKey.rememberOutputDirectory) as? Bool ?? true
-        let detectTags = defaults.object(forKey: DefaultsKey.detectTagsAndCuesheets) as? Bool ?? false
-        let chapterRaw = defaults.string(forKey: DefaultsKey.chapterFormat) ?? ChapterFormat.xml.rawValue
-        let chapterFormat = ChapterFormat(rawValue: chapterRaw) ?? .xml
-        let toFonts = defaults.object(forKey: DefaultsKey.extractAttachmentsToFontsFolder) as? Bool ?? true
-        let existingRaw = defaults.string(forKey: DefaultsKey.existingFileBehavior) ?? ExistingFileBehavior.autoRename.rawValue
-        let existingBehavior = ExistingFileBehavior(rawValue: existingRaw) ?? .autoRename
-        let langRaw = defaults.string(forKey: DefaultsKey.languageCodeFormat) ?? LanguageCodeFormat.iso639_2.rawValue
-        let langFormat = LanguageCodeFormat(rawValue: langRaw) ?? .iso639_2
-        let includeTrackName = defaults.object(forKey: DefaultsKey.includeTrackNameInFilenames) as? Bool ?? false
-
-        return ExtractionPreferences(
-            autoExpandFiles: autoExpand,
-            rememberOutputDirectory: rememberOutput,
-            detectTagsAndCuesheets: detectTags,
-            chapterFormat: chapterFormat,
-            extractAttachmentsToFontsFolder: toFonts,
-            existingFileBehavior: existingBehavior,
-            languageCodeFormat: langFormat,
-            includeTrackNameInFilenames: includeTrackName
-        )
+    /// Bounces the Dock icon once when the app is in the background. `NSApp` is `nil` in headless
+    /// test runners that never create `NSApplication.shared`, so this is a no-op there.
+    private static func requestDockAttentionIfInactive() {
+        let application: NSApplication? = NSApp
+        guard let application, !application.isActive else { return }
+        application.requestUserAttention(.informationalRequest)
     }
 }
 

@@ -418,3 +418,692 @@ struct AppViewModelTests {
         #expect(vm.hasCompletedExtraction == false)
     }
 }
+
+// MARK: - v1.1.0 (Milestone 1B) Parallel-Safe Suites
+
+/// One `UserDefaults(suiteName:)` domain per test; call `tearDown()` in a `defer`.
+struct IsolatedTestDefaults {
+    let suiteName: String
+    let defaults: UserDefaults
+
+    init() throws {
+        suiteName = "com.mobiusgt.reinviska.tests.\(UUID().uuidString)"
+        defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
+    func tearDown() {
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+}
+
+/// Deterministic, adjustable clock for the injected `now` closure.
+final class TestClock: Sendable {
+    private let current: OSAllocatedUnfairLock<Date>
+
+    init(_ start: Date = Date(timeIntervalSinceReferenceDate: 800_000_000)) {
+        current = OSAllocatedUnfairLock(initialState: start)
+    }
+
+    func now() -> Date { current.withLock { $0 } }
+    func advance(by interval: TimeInterval) { current.withLock { $0 += interval } }
+}
+
+private enum TrackFixtures {
+    static func video(_ id: Int, _ index: Int = 1, language: String? = "und") -> MKVTrack {
+        MKVTrack(id: id, type: .video, typeIndex: index, codec: "HEVC", codecID: "V_MPEGH/ISO/HEVC", language: language)
+    }
+
+    static func audio(
+        _ id: Int,
+        _ index: Int,
+        _ language: String?,
+        ietf: String? = nil,
+        isDefault: Bool = false
+    ) -> MKVTrack {
+        MKVTrack(
+            id: id, type: .audio, typeIndex: index, codec: "Opus", codecID: "A_OPUS",
+            language: language, languageIETF: ietf, isDefault: isDefault
+        )
+    }
+
+    static func subtitles(
+        _ id: Int,
+        _ index: Int,
+        _ language: String?,
+        isDefault: Bool = false,
+        isForced: Bool = false,
+        isSelected: Bool = false
+    ) -> MKVTrack {
+        MKVTrack(
+            id: id, type: .subtitles, typeIndex: index, codec: "SubRip/SRT", codecID: "S_TEXT/UTF8",
+            language: language, isDefault: isDefault, isForced: isForced, isSelected: isSelected
+        )
+    }
+
+    static func file(_ name: String, _ tracks: [MKVTrack]) -> MKVFile {
+        MKVFile(url: URL(fileURLWithPath: "/Videos/\(name).mkv"), tracks: tracks)
+    }
+}
+
+extension AppViewModelTests {
+    // MARK: Preferences persistence
+
+    @Suite("v1.1.0 preferences persistence via ExtractionPreferences")
+    @MainActor
+    struct PreferencesPersistence {
+        nonisolated static let configurations: [ExtractionPreferences] = [
+            ExtractionPreferences(
+                createSubfolderPerFile: true,
+                appendForcedTag: false,
+                filenameStyle: .mediaServer,
+                checkForAppUpdatesOnLaunch: false,
+                appearance: .dark,
+                accentColor: .teal
+            ),
+            ExtractionPreferences(
+                existingFileBehavior: .skip,
+                createSubfolderPerFile: true,
+                appendForcedTag: true,
+                filenameStyle: .inviskaClassic,
+                checkForAppUpdatesOnLaunch: false,
+                appearance: .light,
+                accentColor: .graphite
+            ),
+            ExtractionPreferences(
+                autoExpandFiles: false,
+                detectTagsAndCuesheets: true,
+                chapterFormat: .ogmSimple,
+                languageCodeFormat: .bcp47,
+                includeTrackNameInFilenames: true,
+                createSubfolderPerFile: false,
+                appendForcedTag: false,
+                filenameStyle: .mediaServer,
+                checkForAppUpdatesOnLaunch: true,
+                appearance: .system,
+                accentColor: .orange
+            )
+        ]
+
+        @Test("Assigning preferences persists all six v1.1 fields under their UserDefaultsKey raw values", arguments: configurations)
+        func persistsNewFields(_ configuration: ExtractionPreferences) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let defaults = scratch.defaults
+
+            let vm = AppViewModel(userDefaults: defaults)
+            vm.preferences = configuration
+
+            #expect(defaults.object(forKey: UserDefaultsKey.createSubfolderPerFile) as? Bool == configuration.createSubfolderPerFile)
+            #expect(defaults.object(forKey: UserDefaultsKey.appendForcedTag) as? Bool == configuration.appendForcedTag)
+            #expect(defaults.string(forKey: UserDefaultsKey.filenameStyle) == configuration.filenameStyle.rawValue)
+            #expect(defaults.object(forKey: UserDefaultsKey.checkForAppUpdatesOnLaunch) as? Bool == configuration.checkForAppUpdatesOnLaunch)
+            #expect(defaults.string(forKey: UserDefaultsKey.appearance) == configuration.appearance.rawValue)
+            #expect(defaults.string(forKey: UserDefaultsKey.accentColor) == configuration.accentColor.rawValue)
+            #expect(ExtractionPreferences.load(from: defaults) == configuration)
+
+            let reloaded = AppViewModel(userDefaults: defaults)
+            #expect(reloaded.preferences == configuration)
+        }
+
+        @Test("AppViewModel loads values written by ExtractionPreferences.persist(to:)", arguments: configurations)
+        func loadsPersistedFields(_ configuration: ExtractionPreferences) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+
+            configuration.persist(to: scratch.defaults)
+
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            #expect(vm.preferences == configuration)
+        }
+
+        @Test("Editing one v1.1 field keeps every other setting", arguments: AppAccentColor.allCases)
+        func singleFieldEditRoundTrips(_ accent: AppAccentColor) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.preferences.existingFileBehavior = .overwrite
+            vm.preferences.accentColor = accent
+
+            var expected = ExtractionPreferences()
+            expected.existingFileBehavior = .overwrite
+            expected.accentColor = accent
+            #expect(AppViewModel(userDefaults: scratch.defaults).preferences == expected)
+        }
+
+        @Test("A v1.0.0 install keeps its settings and gets v1.1 defaults; unknown raw values fall back")
+        func legacyInstallFallsBack() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let defaults = scratch.defaults
+            defaults.set(false, forKey: UserDefaultsKey.autoExpandFiles)
+            defaults.set(ExistingFileBehavior.skip.rawValue, forKey: UserDefaultsKey.existingFileBehavior)
+            defaults.set(ChapterFormat.ogmSimple.rawValue, forKey: UserDefaultsKey.chapterFormat)
+            defaults.set("neon", forKey: UserDefaultsKey.accentColor)
+            defaults.set("sepia", forKey: UserDefaultsKey.appearance)
+
+            let prefs = AppViewModel(userDefaults: defaults).preferences
+            let fallback = ExtractionPreferences()
+
+            #expect(prefs.autoExpandFiles == false)
+            #expect(prefs.existingFileBehavior == .skip)
+            #expect(prefs.chapterFormat == .ogmSimple)
+            #expect(prefs.createSubfolderPerFile == fallback.createSubfolderPerFile)
+            #expect(prefs.appendForcedTag == fallback.appendForcedTag)
+            #expect(prefs.filenameStyle == fallback.filenameStyle)
+            #expect(prefs.checkForAppUpdatesOnLaunch == fallback.checkForAppUpdatesOnLaunch)
+            #expect(prefs.appearance == fallback.appearance)
+            #expect(prefs.accentColor == fallback.accentColor)
+        }
+    }
+
+    // MARK: Batch Extract by language & flags
+
+    @Suite("v1.1.0 Batch Extract by language & track flags")
+    @MainActor
+    struct LanguageFlagBatch {
+        struct GroupingCase: Sendable, CustomTestStringConvertible {
+            let testDescription: String
+            let files: [[MKVTrack]]
+            let expectedTitles: [String]
+        }
+
+        nonisolated static let groupingCases: [GroupingCase] = [
+            GroupingCase(
+                testDescription: "und/empty omitted when real languages exist",
+                files: [
+                    [TrackFixtures.audio(1, 1, "eng"), TrackFixtures.audio(2, 2, "und"), TrackFixtures.audio(3, 3, "jpn"),
+                     TrackFixtures.subtitles(4, 1, "und"), TrackFixtures.subtitles(5, 2, "eng")],
+                    [TrackFixtures.audio(1, 1, nil), TrackFixtures.subtitles(2, 1, "  ")]
+                ],
+                expectedTitles: ["Audio: eng", "Audio: jpn", "Subtitles: eng"]
+            ),
+            GroupingCase(
+                testDescription: "all-und type falls back to a single und row",
+                files: [
+                    [TrackFixtures.audio(1, 1, "und"), TrackFixtures.audio(2, 2, nil), TrackFixtures.subtitles(3, 1, "eng")],
+                    [TrackFixtures.audio(1, 1, ""), TrackFixtures.subtitles(2, 1, "fre")]
+                ],
+                expectedTitles: ["Audio: und", "Subtitles: eng", "Subtitles: fre"]
+            ),
+            GroupingCase(
+                testDescription: "audio before subtitles, codes normalized and sorted, IETF fallback",
+                files: [
+                    [TrackFixtures.subtitles(1, 1, "jpn"), TrackFixtures.audio(2, 1, "JPN"), TrackFixtures.audio(3, 2, " eng ")],
+                    [TrackFixtures.audio(1, 1, nil, ietf: "pt-BR"), TrackFixtures.subtitles(2, 1, "fre"), TrackFixtures.subtitles(3, 2, "JPN")]
+                ],
+                expectedTitles: ["Audio: eng", "Audio: jpn", "Audio: pt-br", "Subtitles: fre", "Subtitles: jpn"]
+            ),
+            GroupingCase(
+                testDescription: "all three flag rows appear when matching tracks exist",
+                files: [
+                    [TrackFixtures.audio(1, 1, "eng", isDefault: true), TrackFixtures.subtitles(2, 1, "eng", isDefault: true)],
+                    [TrackFixtures.subtitles(1, 1, "eng", isForced: true)]
+                ],
+                expectedTitles: ["Audio: eng", "Subtitles: eng", "Default Audio", "Default Subtitles", "Forced Subtitles"]
+            ),
+            GroupingCase(
+                testDescription: "only present flags appear",
+                files: [[TrackFixtures.audio(1, 1, "eng"), TrackFixtures.subtitles(2, 1, "eng", isForced: true)]],
+                expectedTitles: ["Audio: eng", "Subtitles: eng", "Forced Subtitles"]
+            ),
+            GroupingCase(
+                testDescription: "video-only files produce no language or flag rows",
+                files: [[TrackFixtures.video(0, language: "eng")], [TrackFixtures.video(0, language: "jpn")]],
+                expectedTitles: []
+            )
+        ]
+
+        @Test("Language and flag rows group, filter, and order deterministically", arguments: groupingCases)
+        func grouping(_ testCase: GroupingCase) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.files = testCase.files.enumerated().map { TrackFixtures.file("File \($0.offset)", $0.element) }
+
+            #expect(vm.batchLanguageFlagItems.map(\.title) == testCase.expectedTitles)
+            #expect(vm.batchLanguageFlagItems.allSatisfy { $0.selectionState == .off })
+        }
+
+        @Test("Tri-state stays in sync with Files List and positional rows across shifted track indices", arguments: [false, true])
+        func triStateSyncWithShiftedIndices(reversedFileOrder: Bool) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+
+            // File A: Audio 1 = eng (default), Audio 2 = jpn. File B: Audio 1 = jpn (default), Audio 2 = eng.
+            let fileA = TrackFixtures.file("A", [
+                TrackFixtures.video(0),
+                TrackFixtures.audio(1, 1, "eng", isDefault: true),
+                TrackFixtures.audio(2, 2, "jpn"),
+                TrackFixtures.subtitles(3, 1, "eng"),
+                TrackFixtures.subtitles(4, 2, "eng", isForced: true)
+            ])
+            let fileB = TrackFixtures.file("B", [
+                TrackFixtures.video(0),
+                TrackFixtures.audio(1, 1, "jpn", isDefault: true),
+                TrackFixtures.audio(2, 2, "eng"),
+                TrackFixtures.subtitles(3, 1, "jpn", isForced: true)
+            ])
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.files = reversedFileOrder ? [fileB, fileA] : [fileA, fileB]
+
+            func isSelected(_ file: MKVFile, trackID: Int) throws -> Bool {
+                let current = try #require(vm.files.first { $0.id == file.id })
+                return try #require(current.tracks.first { $0.id == trackID }).isSelected
+            }
+            let audioEng = BatchLanguageFlagKey.language(type: .audio, code: "eng")
+            let audioJpn = BatchLanguageFlagKey.language(type: .audio, code: "jpn")
+            let audioSlot1 = BatchExtractKey.track(type: .audio, index: 1)
+            let audioSlot2 = BatchExtractKey.track(type: .audio, index: 2)
+
+            // Language row → selects A.audio1 and B.audio2 (different positions).
+            vm.toggleBatchLanguageFlagItem(audioEng)
+            #expect(try isSelected(fileA, trackID: 1))
+            #expect(try isSelected(fileB, trackID: 2))
+            #expect(try !isSelected(fileA, trackID: 2))
+            #expect(try !isSelected(fileB, trackID: 1))
+            #expect(vm.selectionState(for: audioEng) == .on)
+            #expect(vm.selectionState(for: audioJpn) == .off)
+            #expect(vm.selectionState(for: audioSlot1) == .mixed)
+            #expect(vm.selectionState(for: audioSlot2) == .mixed)
+            #expect(vm.selectionState(for: .defaultAudio) == .mixed)
+            #expect(vm.hasAnyCheckedItem)
+
+            // Files List checkbox → language row turns mixed.
+            vm.setTrackSelected(fileID: fileB.id, trackID: 2, isSelected: false)
+            #expect(vm.selectionState(for: audioEng) == .mixed)
+            #expect(vm.selectionState(for: audioSlot2) == .off)
+
+            // Flag row (mixed → on) selects both default audio tracks; positional Audio Track 1 becomes on.
+            vm.toggleBatchLanguageFlagItem(.defaultAudio)
+            #expect(vm.selectionState(for: .defaultAudio) == .on)
+            #expect(vm.selectionState(for: audioSlot1) == .on)
+            #expect(vm.selectionState(for: audioJpn) == .mixed)
+
+            // Positional row (on → off) clears the flag and language rows it overlaps.
+            vm.toggleBatchItem(audioSlot1)
+            #expect(vm.selectionState(for: .defaultAudio) == .off)
+            #expect(vm.selectionState(for: audioEng) == .off)
+            #expect(vm.selectionState(for: audioJpn) == .off)
+
+            // Forced subtitles span different positions and languages.
+            vm.toggleBatchLanguageFlagItem(.forcedSubtitles)
+            #expect(try isSelected(fileA, trackID: 4))
+            #expect(try isSelected(fileB, trackID: 3))
+            #expect(try !isSelected(fileA, trackID: 3))
+            #expect(vm.selectionState(for: .language(type: .subtitles, code: "eng")) == .mixed)
+            #expect(vm.selectionState(for: .language(type: .subtitles, code: "jpn")) == .on)
+            #expect(vm.selectionState(for: .track(type: .subtitles, index: 1)) == .mixed)
+        }
+
+        @Test("Each toggle is one files assignment over 150 files", arguments: [
+            BatchLanguageFlagKey.language(type: .audio, code: "eng"),
+            .language(type: .subtitles, code: "jpn"),
+            .defaultAudio,
+            .defaultSubtitles,
+            .forcedSubtitles
+        ])
+        func singleAssignmentBatching(_ key: BatchLanguageFlagKey) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.files = (1...150).map { index in
+                TrackFixtures.file("Episode \(index)", [
+                    TrackFixtures.video(0),
+                    TrackFixtures.audio(1, 1, index.isMultiple(of: 2) ? "eng" : "jpn", isDefault: true),
+                    TrackFixtures.audio(2, 2, index.isMultiple(of: 2) ? "jpn" : "eng"),
+                    TrackFixtures.subtitles(3, 1, "eng", isDefault: true),
+                    TrackFixtures.subtitles(4, 2, "jpn", isForced: true)
+                ])
+            }
+
+            let beforeOn = vm.filesMutationCount
+            vm.toggleBatchLanguageFlagItem(key)
+            #expect(vm.filesMutationCount - beforeOn == 1)
+            #expect(vm.selectionState(for: key) == .on)
+            let matching = vm.files.flatMap(\.tracks).filter { key.matches($0) }
+            #expect(matching.count >= 150)
+            let allMatchingSelected = matching.allSatisfy { $0.isSelected }
+            #expect(allMatchingSelected)
+
+            let beforeOff = vm.filesMutationCount
+            vm.toggleBatchLanguageFlagItem(key)
+            #expect(vm.filesMutationCount - beforeOff == 1)
+            #expect(vm.selectionState(for: key) == .off)
+            #expect(!vm.hasAnyCheckedItem)
+
+            // A row with no matching tracks makes no assignment at all.
+            let beforeNoop = vm.filesMutationCount
+            vm.toggleBatchLanguageFlagItem(.language(type: .audio, code: "kor"))
+            #expect(vm.filesMutationCount == beforeNoop)
+        }
+
+        @Test("Expand/collapse skips the language/flag recompute")
+        func expansionDoesNotRecompute() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.files = [TrackFixtures.file("A", [TrackFixtures.audio(1, 1, "eng", isDefault: true)])]
+            let before = vm.batchLanguageFlagItems
+
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                _ = vm.batchLanguageFlagItems
+            } onChange: {
+                changed.withLock { $0 = true }
+            }
+
+            vm.collapseAll()
+            vm.expandAll()
+            #expect(changed.withLock { $0 } == false)
+            #expect(vm.batchLanguageFlagItems == before)
+        }
+    }
+
+    // MARK: App update checks
+
+    @Suite("v1.1.0 app update launch throttle, manual check, banner dismissal")
+    @MainActor
+    struct AppUpdateChecks {
+        static func makeViewModel(
+            defaults: UserDefaults,
+            clock: TestClock,
+            currentVersion: String = "1.1.0",
+            transport: AppUpdateStubTransport
+        ) -> AppViewModel {
+            AppViewModel(
+                userDefaults: defaults,
+                appUpdateService: AppUpdateService(currentVersion: currentVersion, transport: transport),
+                now: { clock.now() }
+            )
+        }
+
+        struct ThrottleCase: Sendable, CustomTestStringConvertible {
+            let testDescription: String
+            let checkOnLaunch: Bool
+            let lastCheckOffset: TimeInterval?
+            let launchFetches: Bool
+        }
+
+        nonisolated static let throttleCases: [ThrottleCase] = [
+            ThrottleCase(testDescription: "never checked", checkOnLaunch: true, lastCheckOffset: nil, launchFetches: true),
+            ThrottleCase(testDescription: "checked 1 h ago", checkOnLaunch: true, lastCheckOffset: -3_600, launchFetches: false),
+            ThrottleCase(testDescription: "checked 23 h 59 m ago", checkOnLaunch: true, lastCheckOffset: -86_340, launchFetches: false),
+            ThrottleCase(testDescription: "checked exactly 24 h ago", checkOnLaunch: true, lastCheckOffset: -86_400, launchFetches: true),
+            ThrottleCase(testDescription: "checked 3 days ago", checkOnLaunch: true, lastCheckOffset: -259_200, launchFetches: true),
+            ThrottleCase(testDescription: "stored date in the future", checkOnLaunch: true, lastCheckOffset: 7_200, launchFetches: true),
+            ThrottleCase(testDescription: "launch checks off, never checked", checkOnLaunch: false, lastCheckOffset: nil, launchFetches: false),
+            ThrottleCase(testDescription: "launch checks off, stale", checkOnLaunch: false, lastCheckOffset: -259_200, launchFetches: false)
+        ]
+
+        @Test("Launch check respects the preference and the persisted 24-hour throttle", arguments: throttleCases)
+        func launchThrottle(_ testCase: ThrottleCase) async throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let clock = TestClock()
+            let storedDate = testCase.lastCheckOffset.map { clock.now().addingTimeInterval($0) }
+            scratch.defaults.set(testCase.checkOnLaunch, forKey: UserDefaultsKey.checkForAppUpdatesOnLaunch)
+            if let storedDate {
+                scratch.defaults.set(storedDate, forKey: UserDefaultsKey.lastAppUpdateCheckDate)
+            }
+            let transport = AppUpdateStubTransport()
+            let vm = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: transport)
+
+            await vm.checkForAppUpdatesIfNeeded()
+
+            let persisted = scratch.defaults.object(forKey: UserDefaultsKey.lastAppUpdateCheckDate) as? Date
+            if testCase.launchFetches {
+                #expect(transport.requestCount == 1)
+                #expect(persisted == clock.now())
+                #expect(vm.lastAppUpdateCheckDate == clock.now())
+                let update = try #require(vm.availableAppUpdate)
+                #expect(update.versionString == "1.2.0")
+                #expect(vm.appUpdateStatus == .updateAvailable(update))
+            } else {
+                #expect(transport.requestCount == 0)
+                #expect(persisted == storedDate)
+                #expect(vm.appUpdateStatus == .idle)
+                #expect(vm.availableAppUpdate == nil)
+            }
+            #expect(!vm.isCheckingForAppUpdates)
+        }
+
+        @Test("Manual check bypasses the throttle and the launch preference", arguments: throttleCases)
+        func manualBypass(_ testCase: ThrottleCase) async throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let clock = TestClock()
+            scratch.defaults.set(testCase.checkOnLaunch, forKey: UserDefaultsKey.checkForAppUpdatesOnLaunch)
+            if let offset = testCase.lastCheckOffset {
+                scratch.defaults.set(clock.now().addingTimeInterval(offset), forKey: UserDefaultsKey.lastAppUpdateCheckDate)
+            }
+            let transport = AppUpdateStubTransport()
+            let vm = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: transport)
+
+            await vm.checkForAppUpdates(manual: true)
+
+            #expect(transport.requestCount == 1)
+            #expect(scratch.defaults.object(forKey: UserDefaultsKey.lastAppUpdateCheckDate) as? Date == clock.now())
+            #expect(vm.availableAppUpdate?.versionString == "1.2.0")
+        }
+
+        @Test("A successful check re-arms the throttle across launches; a failed one does not")
+        func throttleReArmsAfterSuccessOnly() async throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let clock = TestClock()
+
+            let failing = AppUpdateStubTransport(statusCode: 503)
+            let failedVM = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: failing)
+            await failedVM.checkForAppUpdatesIfNeeded()
+            #expect(failing.requestCount == 1)
+            #expect(failedVM.appUpdateCheckError != nil)
+            #expect(failedVM.lastAppUpdateCheckDate == nil)
+            #expect(!failedVM.shouldShowAppUpdateBanner)
+
+            let transport = AppUpdateStubTransport()
+            let vm = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: transport)
+            await vm.checkForAppUpdatesIfNeeded()
+            await vm.checkForAppUpdatesIfNeeded()
+            #expect(transport.requestCount == 1)
+
+            clock.advance(by: 12 * 3_600)
+            let relaunched = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: transport)
+            await relaunched.checkForAppUpdatesIfNeeded()
+            #expect(transport.requestCount == 1)
+
+            clock.advance(by: 12 * 3_600)
+            await relaunched.checkForAppUpdatesIfNeeded()
+            #expect(transport.requestCount == 2)
+        }
+
+        struct BannerCase: Sendable, CustomTestStringConvertible {
+            let testDescription: String
+            let dismissedVersion: String?
+            let latestTag: String
+            let showsBanner: Bool
+        }
+
+        @Test("Banner honors the stored dismissed version; newer releases re-show it", arguments: [
+            BannerCase(testDescription: "nothing dismissed", dismissedVersion: nil, latestTag: "v1.2.0", showsBanner: true),
+            BannerCase(testDescription: "same version dismissed", dismissedVersion: "1.2.0", latestTag: "v1.2.0", showsBanner: false),
+            BannerCase(testDescription: "same version, trailing zero", dismissedVersion: "1.2", latestTag: "v1.2.0", showsBanner: false),
+            BannerCase(testDescription: "patch release after dismissal", dismissedVersion: "1.2.0", latestTag: "v1.2.1", showsBanner: true),
+            BannerCase(testDescription: "minor release after dismissal", dismissedVersion: "1.2.0", latestTag: "v1.3.0", showsBanner: true),
+            BannerCase(testDescription: "older than dismissed", dismissedVersion: "1.2.0", latestTag: "v1.1.5", showsBanner: false),
+            BannerCase(testDescription: "unparsable stored value", dismissedVersion: "garbage", latestTag: "v1.2.0", showsBanner: true),
+            BannerCase(testDescription: "already up to date", dismissedVersion: nil, latestTag: "v1.1.0", showsBanner: false)
+        ])
+        func bannerVisibility(_ testCase: BannerCase) async throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            if let dismissed = testCase.dismissedVersion {
+                scratch.defaults.set(dismissed, forKey: UserDefaultsKey.dismissedAppUpdateVersion)
+            }
+            let transport = AppUpdateStubTransport(body: AppUpdateFixtures.releaseJSON(tag: testCase.latestTag))
+            let vm = Self.makeViewModel(defaults: scratch.defaults, clock: TestClock(), transport: transport)
+
+            await vm.checkForAppUpdates(manual: true)
+
+            #expect(vm.shouldShowAppUpdateBanner == testCase.showsBanner)
+        }
+
+        @Test("Dismissing hides that version across launches until a newer release appears")
+        func dismissPersistsPerVersion() async throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let clock = TestClock()
+
+            let vm = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: AppUpdateStubTransport())
+            await vm.checkForAppUpdates(manual: true)
+            #expect(vm.shouldShowAppUpdateBanner)
+            #expect(vm.currentAppVersion == "1.1.0")
+
+            vm.dismissAppUpdateBanner()
+            #expect(!vm.shouldShowAppUpdateBanner)
+            #expect(vm.dismissedAppUpdateVersion == "1.2.0")
+            #expect(scratch.defaults.string(forKey: UserDefaultsKey.dismissedAppUpdateVersion) == "1.2.0")
+            // The update is still reported (e.g. in Settings); only the banner is hidden.
+            #expect(vm.availableAppUpdate?.versionString == "1.2.0")
+
+            let sameRelease = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: AppUpdateStubTransport())
+            await sameRelease.checkForAppUpdates(manual: true)
+            #expect(!sameRelease.shouldShowAppUpdateBanner)
+
+            let newer = AppUpdateStubTransport(body: AppUpdateFixtures.releaseJSON(
+                tag: "v1.3.0",
+                htmlURL: "https://github.com/MobiusGT/Re.Inviska/releases/tag/v1.3.0"
+            ))
+            let newerRelease = Self.makeViewModel(defaults: scratch.defaults, clock: clock, transport: newer)
+            await newerRelease.checkForAppUpdates(manual: true)
+            #expect(newerRelease.shouldShowAppUpdateBanner)
+            #expect(newerRelease.availableAppUpdate?.releaseURL.absoluteString == "https://github.com/MobiusGT/Re.Inviska/releases/tag/v1.3.0")
+        }
+
+        @Test("Untrusted release URLs surface as errors and never as an available update")
+        func untrustedReleaseURLFails() async throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let transport = AppUpdateStubTransport(body: AppUpdateFixtures.releaseJSON(
+                tag: "v9.0.0",
+                htmlURL: "https://evil.example/MobiusGT/Re.Inviska/releases/tag/v9.0.0"
+            ))
+            let vm = Self.makeViewModel(defaults: scratch.defaults, clock: TestClock(), transport: transport)
+
+            await vm.checkForAppUpdates(manual: true)
+
+            #expect(vm.availableAppUpdate == nil)
+            #expect(!vm.shouldShowAppUpdateBanner)
+            #expect(vm.appUpdateCheckError != nil)
+            #expect(scratch.defaults.object(forKey: UserDefaultsKey.lastAppUpdateCheckDate) == nil)
+        }
+    }
+
+    // MARK: Copyable mkvextract command
+
+    @Suite("v1.1.0 copyable mkvextract command")
+    @MainActor
+    struct CopyableCommand {
+        static let mkvextractPath = "/opt/homebrew/bin/mkvextract"
+
+        static func makeViewModel(defaults: UserDefaults, mkvextract: Bool = true) -> AppViewModel {
+            let vm = AppViewModel(userDefaults: defaults)
+            vm.toolDiscovery = ToolDiscoveryResult(
+                mkvmergeURL: URL(fileURLWithPath: "/opt/homebrew/bin/mkvmerge"),
+                mkvextractURL: mkvextract ? URL(fileURLWithPath: mkvextractPath) : nil,
+                source: .homebrew,
+                installedVersion: "99.0"
+            )
+            return vm
+        }
+
+        struct CommandCase: Sendable, CustomTestStringConvertible {
+            let testDescription: String
+            let sourcePath: String
+            let expected: String
+        }
+
+        @Test("Returns the exact shell-escaped command for checked items", arguments: [
+            CommandCase(
+                testDescription: "shell-safe path stays bare",
+                sourcePath: "/Volumes/ReInviskaTest-Missing/Show/Episode_01.mkv",
+                expected: "/opt/homebrew/bin/mkvextract /Volumes/ReInviskaTest-Missing/Show/Episode_01.mkv --gui-mode "
+                    + "tracks 2:/Volumes/ReInviskaTest-Missing/Show/Episode_01_track2.eng.srt"
+            ),
+            CommandCase(
+                testDescription: "spaces and apostrophe",
+                sourcePath: "/Volumes/ReInviskaTest-Missing/It's Showtime/Episode 1.mkv",
+                expected: #"/opt/homebrew/bin/mkvextract '/Volumes/ReInviskaTest-Missing/It'\''s Showtime/Episode 1.mkv' --gui-mode "#
+                    + #"tracks '2:/Volumes/ReInviskaTest-Missing/It'\''s Showtime/Episode 1_track2.eng.srt'"#
+            ),
+            CommandCase(
+                testDescription: "command substitution and globs stay literal",
+                sourcePath: "/Volumes/ReInviskaTest-Missing/$(touch pwned) `id` *.mkv",
+                expected: "/opt/homebrew/bin/mkvextract '/Volumes/ReInviskaTest-Missing/$(touch pwned) `id` *.mkv' --gui-mode "
+                    + "tracks '2:/Volumes/ReInviskaTest-Missing/$(touch pwned) `id` *_track2.eng.srt'"
+            )
+        ])
+        func escapedCommand(_ testCase: CommandCase) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = Self.makeViewModel(defaults: scratch.defaults)
+            let file = MKVFile(
+                url: URL(fileURLWithPath: testCase.sourcePath),
+                tracks: [
+                    TrackFixtures.video(0),
+                    TrackFixtures.subtitles(2, 1, "eng", isSelected: true)
+                ]
+            )
+            vm.files = [file]
+
+            let command = try #require(vm.copyableCommand(for: file.id))
+            #expect(command == testCase.expected)
+        }
+
+        @Test("Honors current preferences and the chosen output folder")
+        func followsPreferences() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = Self.makeViewModel(defaults: scratch.defaults)
+            vm.outputDirectoryPath = "/Volumes/ReInviskaTest-Missing/Out Dir"
+            vm.preferences.filenameStyle = .mediaServer
+            vm.preferences.createSubfolderPerFile = true
+            let file = MKVFile(
+                url: URL(fileURLWithPath: "/Volumes/ReInviskaTest-Missing/Show/Episode_01.mkv"),
+                tracks: [TrackFixtures.subtitles(3, 1, "eng", isForced: true, isSelected: true)]
+            )
+            vm.files = [file]
+
+            #expect(vm.copyableCommand(for: file.id) == "/opt/homebrew/bin/mkvextract /Volumes/ReInviskaTest-Missing/Show/Episode_01.mkv "
+                + "--gui-mode tracks '3:/Volumes/ReInviskaTest-Missing/Out Dir/Episode_01/Episode_01.eng.forced.srt'")
+        }
+
+        enum NilReason: String, Sendable, CaseIterable, CustomTestStringConvertible {
+            case nothingChecked
+            case mkvextractUnavailable
+            case unknownFile
+            var testDescription: String { rawValue }
+        }
+
+        @Test("Returns nil when there is nothing to run", arguments: NilReason.allCases)
+        func nilWhenNothingToRun(_ reason: NilReason) throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = Self.makeViewModel(defaults: scratch.defaults, mkvextract: reason != .mkvextractUnavailable)
+            let file = MKVFile(
+                url: URL(fileURLWithPath: "/Volumes/ReInviskaTest-Missing/Show/Episode_01.mkv"),
+                tracks: [TrackFixtures.subtitles(2, 1, "eng", isSelected: reason != .nothingChecked)],
+                chaptersCount: 4,
+                hasTags: true
+            )
+            vm.files = [file]
+
+            let queriedID = reason == .unknownFile ? UUID() : file.id
+            #expect(vm.copyableCommand(for: queriedID) == nil)
+        }
+    }
+}

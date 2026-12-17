@@ -9,7 +9,7 @@
 | Model | `Sources/ReInviskaCore/Models/Preferences.swift` | `AppConstants`, `ExtractionPreferences` (lenient `Codable`, `load(from:)` / `persist(to:)`), `UserDefaultsKey`, `FilenameStyle`, `AppAppearance`, `AppAccentColor`, `ChapterFormat`, `LanguageCodeFormat`, `ExistingFileBehavior`, `SettingsTab` |
 | Model | `Sources/ReInviskaCore/Models/MKVModels.swift` | `MKVFile`, `MKVTrack` (`isForced`, `language`, `languageIETF`), `MKVAttachment`, `MKVTrackType`, `TriStateSelection` |
 | Model | `Sources/ReInviskaCore/Models/ExtractionModels.swift` | `ExtractionPlan`, `MKVExtractGUIMessage`, `ExtractionFileOutcome`, `LogEntry` / `LogLevel`, `BatchRunState` |
-| Model | `Sources/ReInviskaCore/Models/BatchExtractModels.swift` | `BatchExtractKey`, `BatchExtractItem`: Batch Extract column rows |
+| Model | `Sources/ReInviskaCore/Models/BatchExtractModels.swift` | `BatchExtractKey`, `BatchExtractItem` (positional rows); `BatchLanguageFlagKey`, `BatchLanguageFlagItem`, `MKVTrack.normalizedLanguageCode` (language/flag rows) |
 | Model | `Sources/ReInviskaCore/Models/FilesListRow.swift` | `FilesListRow` / `FilesListRowID`: flattened Files List rows |
 | Model | `Sources/ReInviskaCore/Models/ToolStatusModels.swift` | `ToolSource`, `ToolInstallState`, `ToolDiscoveryResult`, `InstallerProgress` |
 | Service | `Sources/ReInviskaCore/Services/FilenameFormatter.swift` | `trackFilename(…disambiguator:)`, `previewTrackFilename(preferences:)`, `perFileOutputDirectory`, `sanitize`, `safeBaseName`, `hasLeadingDot`, `containedOutputURL`, `attachmentOutputURL`, `uniqueOutputURL` |
@@ -21,7 +21,8 @@
 | Service | `Sources/ReInviskaCore/Services/CodecExtensionMapper.swift` | `CodecExtensionMapper.fileExtension(for:)`: codec ID → output extension |
 | Service | `Sources/ReInviskaCore/Services/GzipDecompressor.swift` | `GzipDecompressor` (`Compression`): `latest-release.xml.gz` |
 | Service | `Sources/ReInviskaCore/Services/SemanticVersion.swift` | `SemanticVersion`: version parsing and comparison |
-| ViewModel | `Sources/ReInviskaCore/ViewModels/AppViewModel.swift` | `AppViewModel` (`@MainActor @Observable`): files, selection, preferences persistence, `buildExtractionPlans`, `beginExtraction`; `ExtractionMessageCoalescer` |
+| Service | `Sources/ReInviskaCore/Services/AppUpdateService.swift` | `AppUpdateService` (GitHub `releases/latest`, `api.github.com` pin, 512 KB cap, `html_url` validation), `AppUpdateTransport` seam, `AppUpdateRedirectDelegate`, `AppRelease`, `AppUpdateCheckStatus` |
+| ViewModel | `Sources/ReInviskaCore/ViewModels/AppViewModel.swift` | `AppViewModel` (`@MainActor @Observable`): files, selection, `ExtractionPreferences.load`/`persist`, Batch Extract (positional + language/flag), `beginExtraction` (Dock bounce), `copyableCommand(for:)`, app update checks/banner; `ExtractionMessageCoalescer` |
 | ViewModel | `Sources/ReInviskaCore/ViewModels/MenuState.swift` | `MenuState`: menu enablement snapshot |
 | View | `Sources/ReInviskaCore/Views/MainWindowView.swift` | `MainWindowView`: split layout, toolbar, output folder, Extract button |
 | View | `Sources/ReInviskaCore/Views/FilesListView.swift` | `FilesListView` + row views, `validatedDroppedFileURL` (drop validation) |
@@ -32,7 +33,8 @@
 | View | `Sources/ReInviskaCore/Views/Components/*.swift` | `TriStateCheckbox`, `NoInitialFocusModifier` |
 | Test | `Tests/ReInviskaCoreTests/FilenameFormatterTests.swift` | Naming, sanitization, containment; nested v1.1.0 suites: preferences compatibility, `.forced` × styles, per-file subfolder |
 | Test | `Tests/ReInviskaCoreTests/MKVExtractRunnerTests.swift` | `MKVExtractRunnerTests` (`.serialized`: process + e2e), `ParallelMKVExtractRunnerTests` (pure `resolvePlan`, disambiguation, `shellEscapedCommand`, symlink containment) |
-| Test | `Tests/ReInviskaCoreTests/AppViewModelTests.swift` | View-model flows with isolated `UserDefaults(suiteName:)` |
+| Test | `Tests/ReInviskaCoreTests/AppViewModelTests.swift` | View-model flows with isolated `UserDefaults(suiteName:)`; nested v1.1.0 suites: preferences, language/flag batch, update throttle/banner, copyable command |
+| Test | `Tests/ReInviskaCoreTests/AppUpdateServiceTests.swift` | Offline stub transport: tag parsing, version compare, 512 KB cap, host/redirect pinning, `html_url` validation |
 | Test | `Tests/ReInviskaCoreTests/MKVMergeInspectorTests.swift`, `CodecExtensionMapperTests.swift` | `mkvmerge -J` parsing; codec → extension table |
 | Test | `Tests/ReInviskaCoreTests/MKVToolNixInstallerServiceTests.swift`, `ToolDiscoveryServiceTests.swift` | Installer checksum/signature/mount; tool discovery |
 | Script | `scripts/package-dmg.sh` | Release build → `dist/Re.Inviska.app` (Info.plist, ad-hoc sign) → `Re.Inviska-arm64.dmg` + `.sha256` |

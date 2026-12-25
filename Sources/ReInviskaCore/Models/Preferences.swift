@@ -45,6 +45,7 @@ public enum ChapterFormat: String, CaseIterable, Codable, Sendable, Identifiable
 
 public enum LanguageCodeFormat: String, CaseIterable, Codable, Sendable, Identifiable {
     case iso639_2
+    case iso639_1
     case bcp47
 
     public var id: Self { self }
@@ -52,7 +53,81 @@ public enum LanguageCodeFormat: String, CaseIterable, Codable, Sendable, Identif
     public var displayName: String {
         switch self {
         case .iso639_2: "3-letter ISO 639-2 (e.g. eng)"
+        case .iso639_1: "2-letter ISO 639-1 (e.g. en)"
         case .bcp47: "BCP 47 IETF (e.g. en-US)"
+        }
+    }
+}
+
+/// Hearing-impaired / SDH tag token emitted in Media Server naming mode (v1.2.0).
+public enum MediaServerSDHTagStyle: String, CaseIterable, Codable, Sendable, Identifiable {
+    case sdh
+    case cc
+    case hi
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .sdh: ".sdh"
+        case .cc: ".cc"
+        case .hi: ".hi"
+        }
+    }
+}
+
+/// Chapter export format options (v1.2.0 Wave 2B).
+public enum ChapterExportFormat: String, CaseIterable, Codable, Sendable, Identifiable {
+    case xml
+    case ffmetadata
+    case youtubeTimestamps
+    case podcastJSON
+    case cue
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .xml: "Matroska XML (.xml)"
+        case .ffmetadata: "FFMETADATA (.txt)"
+        case .youtubeTimestamps: "YouTube Timestamps (.txt)"
+        case .podcastJSON: "Podcast Chapters (.json)"
+        case .cue: "CUE Sheet (.cue)"
+        }
+    }
+
+    public var fileExtension: String {
+        switch self {
+        case .xml: "xml"
+        case .ffmetadata: "txt"
+        case .youtubeTimestamps: "txt"
+        case .podcastJSON: "json"
+        case .cue: "cue"
+        }
+    }
+}
+
+/// Post-extraction subtitle conversion target (v1.2.0 Wave 2B).
+public enum SubtitleConversionFormat: String, CaseIterable, Codable, Sendable, Identifiable {
+    case original
+    case srt
+    case webVTT
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .original: "Keep Original"
+        case .srt: "SubRip (.srt)"
+        case .webVTT: "WebVTT (.vtt)"
+        }
+    }
+
+    public var fileExtension: String? {
+        switch self {
+        case .original: nil
+        case .srt: "srt"
+        case .webVTT: "vtt"
         }
     }
 }
@@ -73,12 +148,14 @@ public enum ExistingFileBehavior: String, CaseIterable, Codable, Sendable, Ident
     }
 }
 
-/// Track output naming scheme (v1.1.0).
+/// Track output naming scheme (v1.1.0+, custom template added in v1.2.0).
 public enum FilenameStyle: String, CaseIterable, Codable, Sendable, Identifiable {
-    /// `<baseName>_track<id>[_<trackName>][.<lang>][.forced].<ext>` (v1.0.0 parity).
+    /// `<baseName>_track<id>[_<trackName>][.<lang>][.forced].<ext>` (v1.0.0 parity; built-in read-only preset).
     case inviskaClassic
-    /// `<baseName>[_<trackName>][.<lang>][.forced].<ext>`, the sidecar layout media servers match.
+    /// `<baseName>[_<trackName>][.<lang>][.sdh|.cc|.hi][.commentary][.forced][.default].<ext>` (built-in read-only preset).
     case mediaServer
+    /// User-defined token template rendered by `FilenameFormatter` (v1.2.0).
+    case customTemplate
 
     public var id: Self { self }
 
@@ -86,6 +163,15 @@ public enum FilenameStyle: String, CaseIterable, Codable, Sendable, Identifiable
         switch self {
         case .inviskaClassic: "Inviska Classic"
         case .mediaServer: "Media Server"
+        case .customTemplate: "Custom Template"
+        }
+    }
+
+    /// `true` for the built-in read-only naming presets (`.inviskaClassic` and `.mediaServer`).
+    public var isBuiltInPreset: Bool {
+        switch self {
+        case .inviskaClassic, .mediaServer: true
+        case .customTemplate: false
         }
     }
 }
@@ -165,9 +251,26 @@ public enum UserDefaultsKey {
     // v1.1.0 app update checker state (Milestone 1B)
     public static let lastAppUpdateCheckDate = "state.lastAppUpdateCheckDate"
     public static let dismissedAppUpdateVersion = "state.dismissedAppUpdateVersion"
+
+    // v1.2.0 preferences (Wave 2A naming, templates & selection presets)
+    public static let includeSDHTag = "preferences.includeSDHTag"
+    public static let sdhTagStyle = "preferences.sdhTagStyle"
+    public static let includeCommentaryTag = "preferences.includeCommentaryTag"
+    public static let includeDefaultTag = "preferences.includeDefaultTag"
+    public static let customFilenameTemplate = "preferences.customFilenameTemplate"
+    public static let savedSelectionPresets = "preferences.savedSelectionPresets"
+    public static let autoApplySelectionPresetID = "preferences.autoApplySelectionPresetID"
+
+    // v1.2.0 preferences (Wave 2B fonts, chapters & subtitle conversion)
+    public static let deduplicateBatchFonts = "preferences.deduplicateBatchFonts"
+    public static let checkMissingASSFonts = "preferences.checkMissingASSFonts"
+    public static let chapterExportFormat = "preferences.chapterExportFormat"
+    public static let subtitleConversionFormat = "preferences.subtitleConversionFormat"
 }
 
 public struct ExtractionPreferences: Equatable, Codable, Sendable {
+    public static let defaultCustomFilenameTemplate = "{base}_track{id}_{lang}"
+
     public var autoExpandFiles: Bool
     public var rememberOutputDirectory: Bool
     public var detectTagsAndCuesheets: Bool
@@ -187,6 +290,23 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
     public var appearance: AppAppearance
     public var accentColor: AppAccentColor
 
+    // v1.2.0 Media Server tag options (Media Server mode only)
+    public var includeSDHTag: Bool
+    public var sdhTagStyle: MediaServerSDHTagStyle
+    public var includeCommentaryTag: Bool
+    public var includeDefaultTag: Bool
+
+    // v1.2.0 custom filename template & selection presets
+    public var customFilenameTemplate: String
+    public var savedSelectionPresets: [SelectionPreset]
+    public var autoApplySelectionPresetID: UUID?
+
+    // v1.2.0 Wave 2B batch fonts, chapters & subtitle post-processing
+    public var deduplicateBatchFonts: Bool
+    public var checkMissingASSFonts: Bool
+    public var chapterExportFormat: ChapterExportFormat
+    public var subtitleConversionFormat: SubtitleConversionFormat
+
     public init(
         autoExpandFiles: Bool = true,
         rememberOutputDirectory: Bool = true,
@@ -201,7 +321,18 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         filenameStyle: FilenameStyle = .inviskaClassic,
         checkForAppUpdatesOnLaunch: Bool = true,
         appearance: AppAppearance = .system,
-        accentColor: AppAccentColor = .system
+        accentColor: AppAccentColor = .system,
+        includeSDHTag: Bool = true,
+        sdhTagStyle: MediaServerSDHTagStyle = .sdh,
+        includeCommentaryTag: Bool = true,
+        includeDefaultTag: Bool = false,
+        customFilenameTemplate: String = ExtractionPreferences.defaultCustomFilenameTemplate,
+        savedSelectionPresets: [SelectionPreset] = [],
+        autoApplySelectionPresetID: UUID? = nil,
+        deduplicateBatchFonts: Bool = false,
+        checkMissingASSFonts: Bool = true,
+        chapterExportFormat: ChapterExportFormat = .xml,
+        subtitleConversionFormat: SubtitleConversionFormat = .original
     ) {
         self.autoExpandFiles = autoExpandFiles
         self.rememberOutputDirectory = rememberOutputDirectory
@@ -217,6 +348,17 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         self.checkForAppUpdatesOnLaunch = checkForAppUpdatesOnLaunch
         self.appearance = appearance
         self.accentColor = accentColor
+        self.includeSDHTag = includeSDHTag
+        self.sdhTagStyle = sdhTagStyle
+        self.includeCommentaryTag = includeCommentaryTag
+        self.includeDefaultTag = includeDefaultTag
+        self.customFilenameTemplate = customFilenameTemplate
+        self.savedSelectionPresets = savedSelectionPresets
+        self.autoApplySelectionPresetID = autoApplySelectionPresetID
+        self.deduplicateBatchFonts = deduplicateBatchFonts
+        self.checkMissingASSFonts = checkMissingASSFonts
+        self.chapterExportFormat = chapterExportFormat
+        self.subtitleConversionFormat = subtitleConversionFormat
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -234,6 +376,17 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         case checkForAppUpdatesOnLaunch
         case appearance
         case accentColor
+        case includeSDHTag
+        case sdhTagStyle
+        case includeCommentaryTag
+        case includeDefaultTag
+        case customFilenameTemplate
+        case savedSelectionPresets
+        case autoApplySelectionPresetID
+        case deduplicateBatchFonts
+        case checkMissingASSFonts
+        case chapterExportFormat
+        case subtitleConversionFormat
     }
 
     /// Lenient decoding: a missing key (older payload) or an unknown enum raw value
@@ -260,7 +413,19 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
             filenameStyle: value(.filenameStyle, defaults.filenameStyle),
             checkForAppUpdatesOnLaunch: value(.checkForAppUpdatesOnLaunch, defaults.checkForAppUpdatesOnLaunch),
             appearance: value(.appearance, defaults.appearance),
-            accentColor: value(.accentColor, defaults.accentColor)
+            accentColor: value(.accentColor, defaults.accentColor),
+            includeSDHTag: value(.includeSDHTag, defaults.includeSDHTag),
+            sdhTagStyle: value(.sdhTagStyle, defaults.sdhTagStyle),
+            includeCommentaryTag: value(.includeCommentaryTag, defaults.includeCommentaryTag),
+            includeDefaultTag: value(.includeDefaultTag, defaults.includeDefaultTag),
+            customFilenameTemplate: value(.customFilenameTemplate, defaults.customFilenameTemplate),
+            savedSelectionPresets: value(.savedSelectionPresets, defaults.savedSelectionPresets),
+            autoApplySelectionPresetID: (try? container.decodeIfPresent(UUID.self, forKey: .autoApplySelectionPresetID))
+                ?? defaults.autoApplySelectionPresetID,
+            deduplicateBatchFonts: value(.deduplicateBatchFonts, defaults.deduplicateBatchFonts),
+            checkMissingASSFonts: value(.checkMissingASSFonts, defaults.checkMissingASSFonts),
+            chapterExportFormat: value(.chapterExportFormat, defaults.chapterExportFormat),
+            subtitleConversionFormat: value(.subtitleConversionFormat, defaults.subtitleConversionFormat)
         )
     }
 }
@@ -268,7 +433,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
 // MARK: - UserDefaults Persistence
 
 extension ExtractionPreferences {
-    /// Reads every preference from `defaults`. Missing keys (a v1.0.0 install) and unknown
+    /// Reads every preference from `defaults`. Missing keys (a v1.0.0 / v1.1.0 install) and unknown
     /// raw values fall back to the documented defaults.
     public static func load(from defaults: UserDefaults) -> ExtractionPreferences {
         let fallback = ExtractionPreferences()
@@ -280,6 +445,16 @@ extension ExtractionPreferences {
         func choice<T: RawRepresentable>(_ key: String, _ value: T) -> T where T.RawValue == String {
             defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? value
         }
+
+        let loadedPresets: [SelectionPreset] = {
+            let rawData: Data? = defaults.data(forKey: UserDefaultsKey.savedSelectionPresets)
+                ?? defaults.string(forKey: UserDefaultsKey.savedSelectionPresets).flatMap { $0.data(using: .utf8) }
+            guard let rawData else { return fallback.savedSelectionPresets }
+            return (try? JSONDecoder().decode([SelectionPreset].self, from: rawData)) ?? fallback.savedSelectionPresets
+        }()
+
+        let loadedAutoApplyID = defaults.string(forKey: UserDefaultsKey.autoApplySelectionPresetID)
+            .flatMap(UUID.init(uuidString:))
 
         return ExtractionPreferences(
             autoExpandFiles: bool(UserDefaultsKey.autoExpandFiles, fallback.autoExpandFiles),
@@ -295,7 +470,18 @@ extension ExtractionPreferences {
             filenameStyle: choice(UserDefaultsKey.filenameStyle, fallback.filenameStyle),
             checkForAppUpdatesOnLaunch: bool(UserDefaultsKey.checkForAppUpdatesOnLaunch, fallback.checkForAppUpdatesOnLaunch),
             appearance: choice(UserDefaultsKey.appearance, fallback.appearance),
-            accentColor: choice(UserDefaultsKey.accentColor, fallback.accentColor)
+            accentColor: choice(UserDefaultsKey.accentColor, fallback.accentColor),
+            includeSDHTag: bool(UserDefaultsKey.includeSDHTag, fallback.includeSDHTag),
+            sdhTagStyle: choice(UserDefaultsKey.sdhTagStyle, fallback.sdhTagStyle),
+            includeCommentaryTag: bool(UserDefaultsKey.includeCommentaryTag, fallback.includeCommentaryTag),
+            includeDefaultTag: bool(UserDefaultsKey.includeDefaultTag, fallback.includeDefaultTag),
+            customFilenameTemplate: defaults.string(forKey: UserDefaultsKey.customFilenameTemplate) ?? fallback.customFilenameTemplate,
+            savedSelectionPresets: loadedPresets,
+            autoApplySelectionPresetID: loadedAutoApplyID,
+            deduplicateBatchFonts: bool(UserDefaultsKey.deduplicateBatchFonts, fallback.deduplicateBatchFonts),
+            checkMissingASSFonts: bool(UserDefaultsKey.checkMissingASSFonts, fallback.checkMissingASSFonts),
+            chapterExportFormat: choice(UserDefaultsKey.chapterExportFormat, fallback.chapterExportFormat),
+            subtitleConversionFormat: choice(UserDefaultsKey.subtitleConversionFormat, fallback.subtitleConversionFormat)
         )
     }
 
@@ -315,6 +501,23 @@ extension ExtractionPreferences {
         defaults.set(checkForAppUpdatesOnLaunch, forKey: UserDefaultsKey.checkForAppUpdatesOnLaunch)
         defaults.set(appearance.rawValue, forKey: UserDefaultsKey.appearance)
         defaults.set(accentColor.rawValue, forKey: UserDefaultsKey.accentColor)
+        defaults.set(includeSDHTag, forKey: UserDefaultsKey.includeSDHTag)
+        defaults.set(sdhTagStyle.rawValue, forKey: UserDefaultsKey.sdhTagStyle)
+        defaults.set(includeCommentaryTag, forKey: UserDefaultsKey.includeCommentaryTag)
+        defaults.set(includeDefaultTag, forKey: UserDefaultsKey.includeDefaultTag)
+        defaults.set(customFilenameTemplate, forKey: UserDefaultsKey.customFilenameTemplate)
+        if let presetsData = try? JSONEncoder().encode(savedSelectionPresets) {
+            defaults.set(presetsData, forKey: UserDefaultsKey.savedSelectionPresets)
+        }
+        if let autoApplySelectionPresetID {
+            defaults.set(autoApplySelectionPresetID.uuidString, forKey: UserDefaultsKey.autoApplySelectionPresetID)
+        } else {
+            defaults.removeObject(forKey: UserDefaultsKey.autoApplySelectionPresetID)
+        }
+        defaults.set(deduplicateBatchFonts, forKey: UserDefaultsKey.deduplicateBatchFonts)
+        defaults.set(checkMissingASSFonts, forKey: UserDefaultsKey.checkMissingASSFonts)
+        defaults.set(chapterExportFormat.rawValue, forKey: UserDefaultsKey.chapterExportFormat)
+        defaults.set(subtitleConversionFormat.rawValue, forKey: UserDefaultsKey.subtitleConversionFormat)
     }
 }
 

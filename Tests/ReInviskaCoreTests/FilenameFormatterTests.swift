@@ -776,4 +776,656 @@ extension FilenameFormatterTests {
             #expect(FilenameFormatter.trackFilename(baseName: "Film", track: aviTrack, preferences: prefs) == "Film_track0.avi")
         }
     }
+
+    // MARK: - v1.2.0 Wave 2A: Preferences, ISO 639-1, Media Server Flags & Custom Templates
+
+    @Suite("v1.2.0 Wave 2A preference keys & backward compatibility")
+    struct Wave2APreferences {
+        @Test("Wave 2A & 2B preferences default safely without altering v1.1 behavior")
+        func wave2Defaults() {
+            let prefs = ExtractionPreferences()
+            #expect(prefs.includeSDHTag == true)
+            #expect(prefs.sdhTagStyle == .sdh)
+            #expect(prefs.includeCommentaryTag == true)
+            #expect(prefs.includeDefaultTag == false)
+            #expect(prefs.customFilenameTemplate == "{base}_track{id}_{lang}")
+            #expect(prefs.savedSelectionPresets.isEmpty)
+            #expect(prefs.autoApplySelectionPresetID == nil)
+            #expect(prefs.deduplicateBatchFonts == false)
+            #expect(prefs.checkMissingASSFonts == true)
+            #expect(prefs.chapterExportFormat == .xml)
+            #expect(prefs.subtitleConversionFormat == .original)
+
+            #expect(FilenameStyle.inviskaClassic.isBuiltInPreset == true)
+            #expect(FilenameStyle.mediaServer.isBuiltInPreset == true)
+            #expect(FilenameStyle.customTemplate.isBuiltInPreset == false)
+        }
+
+        @Test("All v1.0, v1.1, and v1.2 UserDefaults keys are unique")
+        func allKeysUnique() {
+            let keys = [
+                // v1.0
+                UserDefaultsKey.autoExpandFiles, UserDefaultsKey.rememberOutputDirectory,
+                UserDefaultsKey.detectTagsAndCuesheets, UserDefaultsKey.chapterFormat,
+                UserDefaultsKey.extractAttachmentsToFontsFolder, UserDefaultsKey.existingFileBehavior,
+                UserDefaultsKey.languageCodeFormat, UserDefaultsKey.includeTrackNameInFilenames,
+                UserDefaultsKey.outputDirectoryPath, UserDefaultsKey.customToolsDirectoryPath,
+                // v1.1
+                UserDefaultsKey.createSubfolderPerFile, UserDefaultsKey.appendForcedTag,
+                UserDefaultsKey.filenameStyle, UserDefaultsKey.checkForAppUpdatesOnLaunch,
+                UserDefaultsKey.appearance, UserDefaultsKey.accentColor,
+                UserDefaultsKey.lastAppUpdateCheckDate, UserDefaultsKey.dismissedAppUpdateVersion,
+                // v1.2 Wave 2A/2B
+                UserDefaultsKey.includeSDHTag, UserDefaultsKey.sdhTagStyle,
+                UserDefaultsKey.includeCommentaryTag, UserDefaultsKey.includeDefaultTag,
+                UserDefaultsKey.customFilenameTemplate, UserDefaultsKey.savedSelectionPresets,
+                UserDefaultsKey.autoApplySelectionPresetID, UserDefaultsKey.deduplicateBatchFonts,
+                UserDefaultsKey.checkMissingASSFonts, UserDefaultsKey.chapterExportFormat,
+                UserDefaultsKey.subtitleConversionFormat
+            ]
+            #expect(Set(keys).count == keys.count)
+        }
+
+        @Test("Wave 2 enum raw values round-trip cleanly")
+        func wave2EnumRoundTrips() {
+            for format in LanguageCodeFormat.allCases {
+                #expect(LanguageCodeFormat(rawValue: format.rawValue) == format)
+            }
+            for style in MediaServerSDHTagStyle.allCases {
+                #expect(MediaServerSDHTagStyle(rawValue: style.rawValue) == style)
+            }
+            for format in ChapterExportFormat.allCases {
+                #expect(ChapterExportFormat(rawValue: format.rawValue) == format)
+            }
+            for format in SubtitleConversionFormat.allCases {
+                #expect(SubtitleConversionFormat(rawValue: format.rawValue) == format)
+            }
+        }
+
+        @Test("Loads v1.1 UserDefaults cleanly and round-trips all Wave 2A/2B preferences including presets")
+        func v11MigrationAndWave2RoundTrip() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let defaults = scratch.defaults
+
+            // Seed a v1.1 UserDefaults domain (no Wave 2 keys present)
+            defaults.set(true, forKey: UserDefaultsKey.createSubfolderPerFile)
+            defaults.set(false, forKey: UserDefaultsKey.appendForcedTag)
+            defaults.set(FilenameStyle.mediaServer.rawValue, forKey: UserDefaultsKey.filenameStyle)
+            defaults.set(AppAppearance.dark.rawValue, forKey: UserDefaultsKey.appearance)
+            defaults.set(AppAccentColor.teal.rawValue, forKey: UserDefaultsKey.accentColor)
+
+            let migrated = ExtractionPreferences.load(from: defaults)
+            #expect(migrated.createSubfolderPerFile == true)
+            #expect(migrated.appendForcedTag == false)
+            #expect(migrated.filenameStyle == .mediaServer)
+            #expect(migrated.appearance == .dark)
+            #expect(migrated.accentColor == .teal)
+            #expect(migrated.includeSDHTag == true)
+            #expect(migrated.sdhTagStyle == .sdh)
+            #expect(migrated.includeCommentaryTag == true)
+            #expect(migrated.includeDefaultTag == false)
+            #expect(migrated.customFilenameTemplate == "{base}_track{id}_{lang}")
+            #expect(migrated.savedSelectionPresets.isEmpty)
+            #expect(migrated.autoApplySelectionPresetID == nil)
+            #expect(migrated.deduplicateBatchFonts == false)
+            #expect(migrated.checkMissingASSFonts == true)
+            #expect(migrated.chapterExportFormat == .xml)
+            #expect(migrated.subtitleConversionFormat == .original)
+
+            // Persist all Wave 2A/2B fields and reload
+            let preset = SelectionPreset(
+                name: "English Subs",
+                rules: [SelectionRule(trackType: .subtitles, language: "en", requiredFlags: [.hearingImpaired])],
+                selectAttachments: true,
+                selectChapters: true,
+                selectTags: false
+            )
+            var updated = migrated
+            updated.languageCodeFormat = .iso639_1
+            updated.filenameStyle = .customTemplate
+            updated.includeSDHTag = false
+            updated.sdhTagStyle = .cc
+            updated.includeCommentaryTag = false
+            updated.includeDefaultTag = true
+            updated.customFilenameTemplate = "{base}.{lang}.{sdh}.{ext}"
+            updated.savedSelectionPresets = [preset]
+            updated.autoApplySelectionPresetID = preset.id
+            updated.deduplicateBatchFonts = true
+            updated.checkMissingASSFonts = false
+            updated.chapterExportFormat = .youtubeTimestamps
+            updated.subtitleConversionFormat = .webVTT
+
+            updated.persist(to: defaults)
+            #expect(ExtractionPreferences.load(from: defaults) == updated)
+
+            // JSON Codable round-trip matches too
+            let jsonData = try JSONEncoder().encode(updated)
+            #expect(try JSONDecoder().decode(ExtractionPreferences.self, from: jsonData) == updated)
+
+            // Clearing autoApplySelectionPresetID removes the stored key cleanly
+            updated.autoApplySelectionPresetID = nil
+            updated.persist(to: defaults)
+            #expect(defaults.string(forKey: UserDefaultsKey.autoApplySelectionPresetID) == nil)
+            #expect(ExtractionPreferences.load(from: defaults).autoApplySelectionPresetID == nil)
+        }
+
+        @Test("Corrupt Wave 2 UserDefaults values fall back to safe defaults")
+        func corruptWave2DefaultsFallback() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let defaults = scratch.defaults
+
+            defaults.set("bogusStyle", forKey: UserDefaultsKey.sdhTagStyle)
+            defaults.set("not-a-uuid", forKey: UserDefaultsKey.autoApplySelectionPresetID)
+            defaults.set(Data("not json".utf8), forKey: UserDefaultsKey.savedSelectionPresets)
+            defaults.set("invalidFormat", forKey: UserDefaultsKey.chapterExportFormat)
+            defaults.set("ass", forKey: UserDefaultsKey.subtitleConversionFormat)
+
+            let loaded = ExtractionPreferences.load(from: defaults)
+            #expect(loaded == ExtractionPreferences())
+        }
+    }
+
+    @Suite("v1.2.0 ISO 639-1 language conversion")
+    struct ISO639_1Conversion {
+        struct Case: Sendable, CustomTestStringConvertible {
+            let language: String?
+            let languageIETF: String?
+            let expected: String?
+            var testDescription: String {
+                "(\(language ?? "nil"), \(languageIETF ?? "nil")) -> \(expected ?? "nil")"
+            }
+        }
+
+        @Test(
+            "Converts ISO 639-2/B, ISO 639-2/T, and BCP 47 codes to 2-letter ISO 639-1 via Foundation",
+            arguments: [
+                Case(language: "eng", languageIETF: "en-US", expected: "en"),
+                Case(language: "ENG", languageIETF: nil, expected: "en"),
+                Case(language: "jpn", languageIETF: nil, expected: "ja"),
+                Case(language: "fre", languageIETF: nil, expected: "fr"),
+                Case(language: "fra", languageIETF: nil, expected: "fr"),
+                Case(language: "ger", languageIETF: nil, expected: "de"),
+                Case(language: "deu", languageIETF: nil, expected: "de"),
+                Case(language: "zho", languageIETF: nil, expected: "zh"),
+                Case(language: "chi", languageIETF: nil, expected: "zh"),
+                Case(language: "dut", languageIETF: nil, expected: "nl"),
+                Case(language: "cze", languageIETF: nil, expected: "cs"),
+                Case(language: "gre", languageIETF: nil, expected: "el"),
+                Case(language: "spa", languageIETF: nil, expected: "es"),
+                Case(language: "kor", languageIETF: nil, expected: "ko"),
+                Case(language: nil, languageIETF: "pt-BR", expected: "pt"),
+                Case(language: "und", languageIETF: "zh-Hans", expected: "zh"),
+                Case(language: "und", languageIETF: nil, expected: nil),
+                Case(language: "und", languageIETF: "und", expected: nil),
+                Case(language: "und-Latn", languageIETF: nil, expected: nil),
+                Case(language: "", languageIETF: "   ", expected: nil),
+                Case(language: nil, languageIETF: nil, expected: nil),
+                // 3-letter-only ISO language and unmapped custom tag stay safe without crashing
+                Case(language: "fil", languageIETF: nil, expected: "fil"),
+                Case(language: "zzz", languageIETF: nil, expected: "zzz")
+            ]
+        )
+        func resolvesAlpha2(_ testCase: Case) {
+            let track = MKVTrack(
+                id: 2,
+                type: .subtitles,
+                typeIndex: 1,
+                codec: "SubRip/SRT",
+                codecID: "S_TEXT/UTF8",
+                language: testCase.language,
+                languageIETF: testCase.languageIETF
+            )
+            #expect(FilenameFormatter.resolvedLanguageCode(for: track, format: .iso639_1) == testCase.expected)
+        }
+
+        @Test("Emits 2-letter ISO 639-1 codes in Classic and Media Server filenames")
+        func iso639_1InStyles() {
+            let track = MKVTrack(
+                id: 3,
+                type: .subtitles,
+                typeIndex: 1,
+                codec: "SubRip/SRT",
+                codecID: "S_TEXT/UTF8",
+                language: "fre",
+                isForced: true
+            )
+            let classic = ExtractionPreferences(languageCodeFormat: .iso639_1, filenameStyle: .inviskaClassic)
+            let mediaServer = ExtractionPreferences(languageCodeFormat: .iso639_1, filenameStyle: .mediaServer)
+            #expect(FilenameFormatter.trackFilename(baseName: "Film", track: track, preferences: classic) == "Film_track3.fr.forced.srt")
+            #expect(FilenameFormatter.trackFilename(baseName: "Film", track: track, preferences: mediaServer) == "Film.fr.forced.srt")
+        }
+    }
+
+    @Suite("v1.2.0 Media Server flag tags & frozen Inviska Classic")
+    struct MediaServerFlagTags {
+        struct Case: Sendable, CustomTestStringConvertible {
+            var style: FilenameStyle = .mediaServer
+            var languageFormat: LanguageCodeFormat = .iso639_1
+            var language: String? = "eng"
+            var isDefault = false
+            var isForced = false
+            var isHearingImpaired = false
+            var isCommentary = false
+            var includeSDHTag = true
+            var sdhTagStyle: MediaServerSDHTagStyle = .sdh
+            var includeCommentaryTag = true
+            var appendForcedTag = true
+            var includeDefaultTag = false
+            let expected: String
+            var testDescription: String { expected }
+        }
+
+        @Test(
+            "Emits deterministic Media Server tags, guards bare .hi, and keeps .inviskaClassic frozen",
+            arguments: [
+                // SDH tag styles with language present
+                Case(isHearingImpaired: true, sdhTagStyle: .sdh, expected: "Movie.en.sdh.srt"),
+                Case(isHearingImpaired: true, sdhTagStyle: .cc, expected: "Movie.en.cc.srt"),
+                Case(isHearingImpaired: true, sdhTagStyle: .hi, expected: "Movie.en.hi.srt"),
+                Case(languageFormat: .iso639_2, isHearingImpaired: true, sdhTagStyle: .hi, expected: "Movie.eng.hi.srt"),
+                // CRITICAL GUARD: .hi falls back to .sdh when no language code is present
+                Case(language: "und", isHearingImpaired: true, sdhTagStyle: .hi, expected: "Movie.sdh.srt"),
+                Case(language: nil, isHearingImpaired: true, sdhTagStyle: .hi, expected: "Movie.sdh.srt"),
+                Case(language: "", isHearingImpaired: true, sdhTagStyle: .hi, expected: "Movie.sdh.srt"),
+                // .sdh and .cc still emit without language
+                Case(language: "und", isHearingImpaired: true, sdhTagStyle: .sdh, expected: "Movie.sdh.srt"),
+                Case(language: "und", isHearingImpaired: true, sdhTagStyle: .cc, expected: "Movie.cc.srt"),
+                // Commentary and default tags
+                Case(isCommentary: true, expected: "Movie.en.commentary.srt"),
+                Case(isDefault: true, includeDefaultTag: false, expected: "Movie.en.srt"),
+                Case(isDefault: true, includeDefaultTag: true, expected: "Movie.en.default.srt"),
+                // Combined deterministic ordering: <lang>.<sdh|cc|hi>.commentary.forced.default.<ext>
+                Case(
+                    isDefault: true,
+                    isForced: true,
+                    isHearingImpaired: true,
+                    isCommentary: true,
+                    sdhTagStyle: .hi,
+                    includeDefaultTag: true,
+                    expected: "Movie.en.hi.commentary.forced.default.srt"
+                ),
+                Case(
+                    language: "und",
+                    isDefault: true,
+                    isForced: true,
+                    isHearingImpaired: true,
+                    isCommentary: true,
+                    sdhTagStyle: .hi,
+                    includeDefaultTag: true,
+                    expected: "Movie.sdh.commentary.forced.default.srt"
+                ),
+                // Toggles off suppress tags
+                Case(
+                    isDefault: true,
+                    isForced: true,
+                    isHearingImpaired: true,
+                    isCommentary: true,
+                    includeSDHTag: false,
+                    includeCommentaryTag: false,
+                    appendForcedTag: false,
+                    includeDefaultTag: false,
+                    expected: "Movie.en.srt"
+                ),
+                // Inviska Classic NEVER emits .sdh / .cc / .hi / .commentary / .default
+                Case(
+                    style: .inviskaClassic,
+                    languageFormat: .iso639_2,
+                    isDefault: true,
+                    isForced: true,
+                    isHearingImpaired: true,
+                    isCommentary: true,
+                    sdhTagStyle: .hi,
+                    includeDefaultTag: true,
+                    expected: "Movie_track3.eng.forced.srt"
+                ),
+                Case(
+                    style: .inviskaClassic,
+                    languageFormat: .iso639_2,
+                    isDefault: true,
+                    isForced: true,
+                    isHearingImpaired: true,
+                    isCommentary: true,
+                    appendForcedTag: false,
+                    includeDefaultTag: true,
+                    expected: "Movie_track3.eng.srt"
+                )
+            ]
+        )
+        func mediaServerAndClassicFlags(_ testCase: Case) {
+            let prefs = ExtractionPreferences(
+                languageCodeFormat: testCase.languageFormat,
+                appendForcedTag: testCase.appendForcedTag,
+                filenameStyle: testCase.style,
+                includeSDHTag: testCase.includeSDHTag,
+                sdhTagStyle: testCase.sdhTagStyle,
+                includeCommentaryTag: testCase.includeCommentaryTag,
+                includeDefaultTag: testCase.includeDefaultTag
+            )
+            let track = MKVTrack(
+                id: 3,
+                type: .subtitles,
+                typeIndex: 1,
+                codec: "SubRip/SRT",
+                codecID: "S_TEXT/UTF8",
+                language: testCase.language,
+                isDefault: testCase.isDefault,
+                isForced: testCase.isForced,
+                isHearingImpaired: testCase.isHearingImpaired,
+                isCommentary: testCase.isCommentary
+            )
+            #expect(FilenameFormatter.trackFilename(baseName: "Movie", track: track, preferences: prefs) == testCase.expected)
+        }
+    }
+
+    @Suite("v1.2.0 custom filename templates, containment & live previews")
+    struct CustomFilenameTemplates {
+        @Test("Renders every supported custom template token accurately")
+        func allTokens() {
+            let track = MKVTrack(
+                id: 4,
+                type: .subtitles,
+                typeIndex: 2,
+                codec: "SubStationAlpha",
+                codecID: "S_TEXT/ASS",
+                trackName: "Signs & Songs",
+                language: "jpn",
+                languageIETF: "ja-JP",
+                isDefault: true,
+                isForced: true,
+                isHearingImpaired: true,
+                isCommentary: true
+            )
+            let prefs = ExtractionPreferences(
+                languageCodeFormat: .iso639_1,
+                filenameStyle: .customTemplate,
+                customFilenameTemplate: "{base}_{id}_{type}_{typeIndex}_{lang}_{name}_{codec}.{sdh}.{commentary}.{forced}.{default}.{ext}"
+            )
+            #expect(
+                FilenameFormatter.trackFilename(baseName: "Episode_01", track: track, preferences: prefs)
+                    == "Episode_01_4_subtitles_2_ja_Signs & Songs_ASS.sdh.commentary.forced.default.ass"
+            )
+        }
+
+        struct CollapseCase: Sendable, CustomTestStringConvertible {
+            let template: String
+            let baseName: String
+            let language: String?
+            let trackName: String?
+            let isForced: Bool
+            let isSDH: Bool
+            let expected: String
+            var testDescription: String { "\(template) -> \(expected)" }
+        }
+
+        @Test(
+            "Collapses redundant separators around empty conditional tokens without mangling {base}",
+            arguments: [
+                // Default template with and without language
+                CollapseCase(
+                    template: "{base}_track{id}_{lang}",
+                    baseName: "Movie",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Movie_track3_eng.ass"
+                ),
+                CollapseCase(
+                    template: "{base}_track{id}_{lang}",
+                    baseName: "Movie",
+                    language: "und",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Movie_track3.ass"
+                ),
+                // {base} with __, --, .. is NEVER mangled
+                CollapseCase(
+                    template: "{base}_{name}_{lang}",
+                    baseName: "Show__01--Final..Cut",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Show__01--Final..Cut_eng.ass"
+                ),
+                CollapseCase(
+                    template: "{base}_{name}_{lang}",
+                    baseName: "Show__01--Final..Cut",
+                    language: "und",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Show__01--Final..Cut.ass"
+                ),
+                // Dotted flag chain collapses `..` cleanly
+                CollapseCase(
+                    template: "{base}.{lang}.{sdh}.{commentary}.{forced}.{default}.{ext}",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: true,
+                    isSDH: false,
+                    expected: "Film.eng.forced.ass"
+                ),
+                CollapseCase(
+                    template: "{base}.{lang}.{sdh}.{commentary}.{forced}.{default}.{ext}",
+                    baseName: "Film",
+                    language: "und",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film.ass"
+                ),
+                // Hyphenated & spaced separators
+                CollapseCase(
+                    template: "{base}-{name}-{lang}",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film-eng.ass"
+                ),
+                CollapseCase(
+                    template: "{base} - {name} - {lang}",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film - eng.ass"
+                ),
+                // Mixed separator before surviving token or extension
+                CollapseCase(
+                    template: "{base}-{name}.{lang}",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film.eng.ass"
+                ),
+                CollapseCase(
+                    template: "{base}_{name}.{ext}",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film.ass"
+                ),
+                // Leading empty conditional
+                CollapseCase(
+                    template: "{lang}_{base}",
+                    baseName: "Film",
+                    language: "und",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film.ass"
+                ),
+                // {ext} omitted vs trailing vs mid-template vs trailing literal dot
+                CollapseCase(
+                    template: "{base}.{ext}",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film.ass"
+                ),
+                CollapseCase(
+                    template: "{base}_{ext}_{id}",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film_ass_3"
+                ),
+                CollapseCase(
+                    template: "{base}.",
+                    baseName: "Film",
+                    language: "eng",
+                    trackName: nil,
+                    isForced: false,
+                    isSDH: false,
+                    expected: "Film.ass"
+                )
+            ]
+        )
+        func separatorCollapseAndExt(_ testCase: CollapseCase) {
+            let prefs = ExtractionPreferences(
+                filenameStyle: .customTemplate,
+                customFilenameTemplate: testCase.template
+            )
+            let track = MKVTrack(
+                id: 3,
+                type: .subtitles,
+                typeIndex: 1,
+                codec: "SubStationAlpha",
+                codecID: "S_TEXT/ASS",
+                trackName: testCase.trackName,
+                language: testCase.language,
+                isForced: testCase.isForced,
+                isHearingImpaired: testCase.isSDH
+            )
+            #expect(
+                FilenameFormatter.trackFilename(baseName: testCase.baseName, track: track, preferences: prefs)
+                    == testCase.expected
+            )
+        }
+
+        @Test("Custom templates respect disambiguator cleanly and never loop in MKVExtractRunner.resolvePlan")
+        func customTemplateDisambiguation() {
+            let prefs = ExtractionPreferences(
+                filenameStyle: .customTemplate,
+                customFilenameTemplate: "{base}.{lang}.{ext}"
+            )
+            let t1 = MKVTrack(id: 2, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", language: "eng")
+            let t2 = MKVTrack(id: 3, type: .subtitles, typeIndex: 2, codec: "SRT", codecID: "S_TEXT/UTF8", language: "eng")
+
+            #expect(FilenameFormatter.trackFilename(baseName: "Show", track: t2, preferences: prefs, disambiguator: "track3") == "Show.eng_track3.srt")
+
+            let plan = ExtractionPlan(
+                sourceURL: URL(fileURLWithPath: "/Videos/Show.mkv"),
+                outputDirectory: URL(fileURLWithPath: "/Videos", isDirectory: true),
+                selectedTracks: [t1, t2],
+                extractTimecodes: false,
+                extractCues: false,
+                extractChapters: false,
+                extractTags: false,
+                extractCuesheet: false,
+                selectedAttachments: [],
+                preferences: prefs
+            )
+            let resolved = MKVExtractRunner.resolvePlan(plan, fileExists: { _ in false })
+            #expect(resolved.outputFiles.map(\.lastPathComponent) == ["Show.eng.srt", "Show.eng_track3.srt"])
+        }
+
+        @Test(
+            "Adversarial custom templates stay sanitized, dot-safe, and strictly contained",
+            arguments: [
+                "../{base}/{lang}.{ext}",
+                ".{base}.{ext}",
+                ".\u{034F}{base}.{ext}",
+                "{base}\u{0000}\u{202E}.{ext}",
+                "../../etc/{base}",
+                "",
+                "   ",
+                "{lang}",
+                "{lang}.{ext}",
+                "{base}_{lang",
+                "{base}_{unknown}.{ext}"
+            ]
+        )
+        func adversarialTemplateSafety(template: String) {
+            let outDir = URL(fileURLWithPath: "/tmp/out", isDirectory: true)
+            let prefs = ExtractionPreferences(
+                filenameStyle: .customTemplate,
+                customFilenameTemplate: template
+            )
+            let track = MKVTrack(
+                id: 5,
+                type: .subtitles,
+                typeIndex: 1,
+                codec: "SRT",
+                codecID: "S_TEXT/UTF8",
+                language: "und"
+            )
+            let rendered = FilenameFormatter.trackFilename(baseName: "Movie", track: track, preferences: prefs)
+            #expect(!rendered.isEmpty)
+            #expect(!FilenameFormatter.hasLeadingDot(rendered))
+            #expect(rendered != "." && rendered != "..")
+            #expect(!rendered.unicodeScalars.contains("/"))
+            #expect(!rendered.unicodeScalars.contains("\\"))
+            #expect(!rendered.unicodeScalars.contains(":"))
+            #expect(!rendered.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }))
+
+            let contained = FilenameFormatter.containedOutputURL(in: outDir, fileName: rendered, fallbackFileName: "fallback.srt")
+            #expect(contained.deletingLastPathComponent().path == "/tmp/out")
+            #expect(contained.lastPathComponent == rendered)
+        }
+
+        @Test("Settings live preview helpers work for Inviska Classic, Media Server flags/ISO 639-1, and Custom Templates")
+        func settingsLivePreviews() {
+            // Classic + ISO 639-1
+            let classicISO1 = ExtractionPreferences(languageCodeFormat: .iso639_1, filenameStyle: .inviskaClassic)
+            #expect(FilenameFormatter.previewTrackFilename(preferences: classicISO1) == "Episode_01_track3.en.forced.ass")
+
+            // Media Server + ISO 639-1 + default + SDH (.hi) + commentary
+            let mediaServer = ExtractionPreferences(
+                languageCodeFormat: .iso639_1,
+                createSubfolderPerFile: true,
+                filenameStyle: .mediaServer,
+                includeSDHTag: true,
+                sdhTagStyle: .hi,
+                includeCommentaryTag: true,
+                includeDefaultTag: true
+            )
+            #expect(FilenameFormatter.previewTrackFilename(preferences: mediaServer) == "Episode_01.en.forced.default.ass")
+            #expect(FilenameFormatter.previewRelativeOutputPath(preferences: mediaServer) == "Episode_01/Episode_01.en.forced.default.ass")
+            #expect(
+                FilenameFormatter.previewTrackFilename(preferences: mediaServer, track: FilenameFormatter.previewSDHTrack)
+                    == "Episode_01.en.hi.srt"
+            )
+            #expect(
+                FilenameFormatter.previewTrackFilename(preferences: mediaServer, track: FilenameFormatter.previewCommentaryTrack)
+                    == "Episode_01.en.commentary.aac"
+            )
+
+            // Custom template preview
+            let custom = ExtractionPreferences(
+                languageCodeFormat: .iso639_1,
+                createSubfolderPerFile: true,
+                filenameStyle: .customTemplate,
+                customFilenameTemplate: "{base}_{codec}_{lang}.{forced}.{ext}"
+            )
+            #expect(FilenameFormatter.previewTrackFilename(preferences: custom) == "Episode_01_ASS_en.forced.ass")
+            #expect(FilenameFormatter.previewRelativeOutputPath(preferences: custom) == "Episode_01/Episode_01_ASS_en.forced.ass")
+        }
+    }
 }

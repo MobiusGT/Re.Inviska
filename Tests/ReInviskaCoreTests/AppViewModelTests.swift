@@ -1133,4 +1133,361 @@ extension AppViewModelTests {
             #expect(vm.copyableCommand(for: queriedID) == nil)
         }
     }
+
+    // MARK: - v1.2.0 Wave 2A: Expanded Batch Extract Rows (Flags, Codecs, Track-Name Match)
+
+    @Suite("v1.2.0 expanded Batch Extract rows (flags, codecs & track-name match)")
+    @MainActor
+    struct ExpandedBatchExtract {
+        @Test("Surfaces SDH, Commentary, and Original flag rows scoped by track type and syncs tri-state in one assignment")
+        func expandedFlagRows() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+
+            let fileA = MKVFile(
+                url: URL(fileURLWithPath: "/Videos/Film_A.mkv"),
+                tracks: [
+                    MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC", codecID: "V_MPEGH/ISO/HEVC"),
+                    MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "TrueHD", codecID: "A_TRUEHD", language: "jpn", isDefault: true, isOriginal: true),
+                    MKVTrack(id: 2, type: .audio, typeIndex: 2, codec: "AAC", codecID: "A_AAC", language: "eng", isCommentary: true),
+                    MKVTrack(id: 3, type: .subtitles, typeIndex: 1, codec: "SubRip/SRT", codecID: "S_TEXT/UTF8", language: "eng", isHearingImpaired: true)
+                ]
+            )
+            let fileB = MKVFile(
+                url: URL(fileURLWithPath: "/Videos/Film_B.mkv"),
+                tracks: [
+                    MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC", codecID: "V_MPEGH/ISO/HEVC"),
+                    MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "FLAC", codecID: "A_FLAC", language: "jpn", isOriginal: true),
+                    MKVTrack(id: 2, type: .subtitles, typeIndex: 1, codec: "ASS", codecID: "S_TEXT/ASS", language: "eng", isHearingImpaired: true),
+                    MKVTrack(id: 3, type: .subtitles, typeIndex: 2, codec: "ASS", codecID: "S_TEXT/ASS", language: "eng", isCommentary: true)
+                ]
+            )
+            vm.files = [fileA, fileB]
+
+            let titles = vm.batchLanguageFlagItems.map(\.title)
+            #expect(titles == [
+                "Audio: eng",
+                "Audio: jpn",
+                "Subtitles: eng",
+                "Default Audio",
+                "SDH Subtitles",
+                "Commentary Audio",
+                "Commentary Subtitles",
+                "Original Audio"
+            ])
+
+            let beforeToggle = vm.filesMutationCount
+            vm.toggleBatchLanguageFlagItem(.hearingImpaired(type: .subtitles))
+            #expect(vm.filesMutationCount - beforeToggle == 1)
+            #expect(vm.selectionState(for: .hearingImpaired(type: .subtitles)) == .on)
+            #expect(vm.files[0].tracks[3].isSelected == true)
+            #expect(vm.files[1].tracks[2].isSelected == true)
+            #expect(vm.files[1].tracks[3].isSelected == false)
+
+            // Unchecking one SDH track turns SDH Subtitles mixed
+            vm.setTrackSelected(fileID: fileA.id, trackID: 3, isSelected: false)
+            #expect(vm.selectionState(for: .hearingImpaired(type: .subtitles)) == .mixed)
+
+            // Original Audio toggles both Japanese original tracks across files in one assignment
+            let beforeOriginal = vm.filesMutationCount
+            vm.toggleBatchLanguageFlagItem(.original(type: .audio))
+            #expect(vm.filesMutationCount - beforeOriginal == 1)
+            #expect(vm.selectionState(for: .original(type: .audio)) == .on)
+            #expect(vm.selectionState(for: .language(type: .audio, code: "jpn")) == .on)
+        }
+
+        @Test("Groups codec rows by (trackType, normalizedCodecLabel), toggles in one assignment, and skips recompute on expand/collapse")
+        func codecRows() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+
+            let fileA = MKVFile(
+                url: URL(fileURLWithPath: "/Videos/Ep1.mkv"),
+                tracks: [
+                    MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC/H.265/MPEG-H", codecID: "V_MPEGH/ISO/HEVC"),
+                    MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "TrueHD Atmos", codecID: "A_TRUEHD", language: "eng"),
+                    MKVTrack(id: 2, type: .audio, typeIndex: 2, codec: "FLAC", codecID: "A_FLAC", language: "jpn"),
+                    MKVTrack(id: 3, type: .subtitles, typeIndex: 1, codec: "HDMV PGS", codecID: "S_HDMV/PGS", language: "eng"),
+                    MKVTrack(id: 4, type: .subtitles, typeIndex: 2, codec: "SubStationAlpha", codecID: "S_TEXT/ASS", language: "eng")
+                ]
+            )
+            let fileB = MKVFile(
+                url: URL(fileURLWithPath: "/Videos/Ep2.mkv"),
+                tracks: [
+                    MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC", codecID: "V_MPEGH/ISO/HEVC"),
+                    MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "FLAC", codecID: "A_FLAC", language: "jpn"),
+                    MKVTrack(id: 2, type: .subtitles, typeIndex: 1, codec: "ASS", codecID: "S_ASS", language: "eng")
+                ]
+            )
+            vm.files = [fileA, fileB]
+
+            #expect(vm.batchCodecItems.map(\.title) == [
+                "Video: HEVC",
+                "Audio: FLAC",
+                "Audio: TrueHD",
+                "Subtitles: ASS",
+                "Subtitles: PGS"
+            ])
+
+            // Toggle Subtitles: ASS selects both S_TEXT/ASS and S_ASS in one assignment
+            let assKey = BatchCodecKey(type: .subtitles, codecLabel: "ASS")
+            let before = vm.filesMutationCount
+            vm.toggleBatchCodecItem(assKey)
+            #expect(vm.filesMutationCount - before == 1)
+            #expect(vm.selectionState(for: assKey) == .on)
+            #expect(vm.files[0].tracks[4].isSelected == true)
+            #expect(vm.files[1].tracks[2].isSelected == true)
+            #expect(vm.files[0].tracks[3].isSelected == false)
+
+            // Unmatched codec key is a no-op
+            let beforeNoop = vm.filesMutationCount
+            vm.toggleBatchCodecItem(BatchCodecKey(type: .audio, codecLabel: "Opus"))
+            #expect(vm.filesMutationCount == beforeNoop)
+
+            // Expand/collapse skips batchCodecItems recompute
+            let codecsBefore = vm.batchCodecItems
+            let codecsChanged = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                _ = vm.batchCodecItems
+            } onChange: {
+                codecsChanged.withLock { $0 = true }
+            }
+            vm.collapseAll()
+            vm.expandAll()
+            #expect(codecsChanged.withLock { $0 } == false)
+            #expect(vm.batchCodecItems == codecsBefore)
+        }
+
+        @Test("Track-name match predicate & toggle handle substring, regex, invalid regex, blank queries, and single-assignment updates")
+        func trackNameMatchHelpers() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+
+            vm.files = [
+                MKVFile(
+                    url: URL(fileURLWithPath: "/Videos/Ep1.mkv"),
+                    tracks: [
+                        MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "AAC", codecID: "A_AAC", trackName: "Director Commentary"),
+                        MKVTrack(id: 2, type: .subtitles, typeIndex: 1, codec: "ASS", codecID: "S_TEXT/ASS", trackName: "Signs & Songs"),
+                        MKVTrack(id: 3, type: .subtitles, typeIndex: 2, codec: "ASS", codecID: "S_TEXT/ASS", trackName: "Full Dialogue")
+                    ]
+                ),
+                MKVFile(
+                    url: URL(fileURLWithPath: "/Videos/Ep2.mkv"),
+                    tracks: [
+                        MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "ASS", codecID: "S_TEXT/ASS", trackName: "English Signs"),
+                        MKVTrack(id: 2, type: .subtitles, typeIndex: 2, codec: "ASS", codecID: "S_TEXT/ASS", trackName: nil)
+                    ]
+                )
+            ]
+
+            #expect(vm.matchingTrackCount(forNameQuery: "signs") == 2)
+            #expect(vm.selectionState(matchingTrackName: "signs") == .off)
+
+            // Single-assignment toggle on case-insensitive substring
+            let before = vm.filesMutationCount
+            vm.toggleTracks(matchingName: "SIGNS")
+            #expect(vm.filesMutationCount - before == 1)
+            #expect(vm.selectionState(matchingTrackName: "signs") == .on)
+            #expect(vm.files[0].tracks[1].isSelected == true)
+            #expect(vm.files[1].tracks[0].isSelected == true)
+            #expect(vm.files[0].tracks[2].isSelected == false)
+
+            // Regex query across track names
+            #expect(vm.matchingTrackCount(forNameQuery: "commentary|dialogue", isRegex: true) == 2)
+            let beforeRegex = vm.filesMutationCount
+            vm.toggleTracks(matchingName: "commentary|dialogue", isRegex: true)
+            #expect(vm.filesMutationCount - beforeRegex == 1)
+            #expect(vm.files[0].tracks[0].isSelected == true)
+            #expect(vm.files[0].tracks[2].isSelected == true)
+
+            // Scoped by trackType
+            #expect(vm.matchingTrackCount(forNameQuery: "commentary|dialogue", isRegex: true, trackType: .audio) == 1)
+
+            // Blank query and invalid regex are safe no-ops
+            let beforeUnsafe = vm.filesMutationCount
+            #expect(vm.matchingTrackCount(forNameQuery: "   ", trackType: .subtitles) == 0)
+            #expect(vm.selectionState(matchingTrackName: "   ", trackType: .subtitles) == .off)
+            vm.toggleTracks(matchingName: "   ", trackType: .subtitles)
+            vm.toggleTracks(matchingName: "[invalid", isRegex: true)
+            #expect(vm.filesMutationCount == beforeUnsafe)
+        }
+    }
+
+    // MARK: - v1.2.0 Wave 2A: Selection Presets Lifecycle & Auto-Apply
+
+    @Suite("v1.2.0 Selection Presets persistence, application & inspection auto-apply")
+    @MainActor
+    struct SelectionPresetsWorkflow {
+        @Test("Save, update, delete, apply, and persist SelectionPresets with single-assignment batching")
+        func presetCRUDAndApply() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+
+            var preset = SelectionPreset(
+                name: "English Subs + Fonts",
+                rules: [SelectionRule(trackType: .subtitles, language: "en")],
+                selectAttachments: true,
+                selectChapters: true,
+                selectTags: false
+            )
+            vm.saveSelectionPreset(preset)
+            #expect(vm.preferences.savedSelectionPresets == [preset])
+
+            // Update existing preset in place by ID
+            preset.name = "English ASS + Fonts"
+            preset.rules = [SelectionRule(trackType: .subtitles, language: "en", codecQuery: "ASS")]
+            vm.saveSelectionPreset(preset)
+            #expect(vm.preferences.savedSelectionPresets.count == 1)
+            #expect(vm.preferences.savedSelectionPresets[0].name == "English ASS + Fonts")
+
+            // Auto-apply ID persists and reloads across instances
+            vm.setAutoApplySelectionPreset(id: preset.id)
+            #expect(vm.preferences.autoApplySelectionPresetID == preset.id)
+            #expect(vm.activeAutoApplySelectionPreset == preset)
+
+            let reloaded = AppViewModel(userDefaults: scratch.defaults)
+            #expect(reloaded.preferences.savedSelectionPresets == [preset])
+            #expect(reloaded.preferences.autoApplySelectionPresetID == preset.id)
+            #expect(reloaded.activeAutoApplySelectionPreset == preset)
+
+            // Apply preset across loaded files in one files assignment
+            vm.files = [
+                MKVFile(
+                    url: URL(fileURLWithPath: "/Videos/Ep1.mkv"),
+                    tracks: [
+                        MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC", codecID: "V_MPEGH/ISO/HEVC", isSelected: true),
+                        MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "SubStationAlpha", codecID: "S_TEXT/ASS", language: "eng"),
+                        MKVTrack(id: 2, type: .subtitles, typeIndex: 2, codec: "HDMV PGS", codecID: "S_HDMV/PGS", language: "eng")
+                    ],
+                    chaptersCount: 4,
+                    hasTags: true,
+                    attachments: [MKVAttachment(id: 1, fileName: "Font.ttf")],
+                    extractTags: true
+                ),
+                MKVFile(
+                    url: URL(fileURLWithPath: "/Videos/Ep2.mkv"),
+                    tracks: [
+                        MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "ASS", codecID: "S_ASS", language: "eng")
+                    ],
+                    chaptersCount: 0,
+                    hasTags: false
+                )
+            ]
+
+            let beforeApply = vm.filesMutationCount
+            vm.applySelectionPreset(preset)
+            #expect(vm.filesMutationCount - beforeApply == 1)
+            #expect(vm.files[0].tracks.map(\.isSelected) == [false, true, false])
+            #expect(vm.files[0].attachments[0].isSelected == true)
+            #expect(vm.files[0].extractChapters == true)
+            #expect(vm.files[0].extractTags == false)
+            #expect(vm.files[1].tracks.map(\.isSelected) == [true])
+            #expect(vm.files[1].extractChapters == false)
+            #expect(vm.selectionState(for: BatchCodecKey(type: .subtitles, codecLabel: "ASS")) == .on)
+
+            // Setting auto-apply to an unknown UUID clears it to nil
+            vm.setAutoApplySelectionPreset(id: UUID())
+            #expect(vm.preferences.autoApplySelectionPresetID == nil)
+
+            // Deleting the active auto-apply preset clears autoApplySelectionPresetID
+            vm.setAutoApplySelectionPreset(id: preset.id)
+            vm.deleteSelectionPreset(id: preset.id)
+            #expect(vm.preferences.savedSelectionPresets.isEmpty)
+            #expect(vm.preferences.autoApplySelectionPresetID == nil)
+            #expect(vm.activeAutoApplySelectionPreset == nil)
+        }
+
+        @Test("Auto-applies configured preset when newly inspected files are added, and preserves v1.1 default when nil or missing")
+        func autoApplyOnFileInspection() async throws {
+            let fm = FileManager.default
+            let tempDir = fm.temporaryDirectory.appendingPathComponent("reinviska-preset-auto-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tempDir) }
+
+            let mockMerge = tempDir.appendingPathComponent("mock-mkvmerge")
+            let mergeScript = """
+            #!/bin/sh
+            cat <<'JSON'
+            {
+              "container": { "recognized": true, "supported": true, "type": "Matroska" },
+              "tracks": [
+                { "id": 0, "type": "video", "codec": "HEVC", "properties": { "codec_id": "V_MPEGH/ISO/HEVC", "language": "und" } },
+                { "id": 1, "type": "audio", "codec": "FLAC", "properties": { "codec_id": "A_FLAC", "language": "jpn", "flag_original": true } },
+                { "id": 2, "type": "subtitles", "codec": "SubStationAlpha", "properties": { "codec_id": "S_TEXT/ASS", "language": "eng", "track_name": "Signs & Songs", "forced_track": true } }
+              ],
+              "attachments": [
+                { "id": 1, "file_name": "Font.ttf", "content_type": "font/ttf", "size": 1024 }
+              ],
+              "chapters": [{ "num_entries": 6 }]
+            }
+            JSON
+            """
+            try mergeScript.write(to: mockMerge, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockMerge.path)
+
+            let file1 = tempDir.appendingPathComponent("Ep_01.mkv")
+            let file2 = tempDir.appendingPathComponent("Ep_02.mkv")
+            let file3 = tempDir.appendingPathComponent("Ep_03.mkv")
+            for url in [file1, file2, file3] {
+                try Data("dummy".utf8).write(to: url)
+            }
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.toolDiscovery = ToolDiscoveryResult(
+                mkvmergeURL: mockMerge,
+                mkvextractURL: URL(fileURLWithPath: "/usr/local/bin/mkvextract"),
+                source: .customDirectory,
+                installedVersion: "99.0"
+            )
+
+            // 1. Default (autoApplySelectionPresetID == nil) leaves new files unchecked (v1.1 behavior)
+            await vm.addURLs([file1])
+            #expect(vm.files.count == 1)
+            #expect(vm.files[0].tracks.allSatisfy { !$0.isSelected })
+            #expect(vm.files[0].attachments.allSatisfy { !$0.isSelected })
+            #expect(vm.files[0].extractChapters == false)
+
+            // 2. Stale autoApplySelectionPresetID (pointing to a missing preset) also preserves v1.1 default
+            vm.preferences.autoApplySelectionPresetID = UUID()
+            await vm.addURLs([file2])
+            #expect(vm.files.count == 2)
+            let ep2 = try #require(vm.files.first { $0.fileName == "Ep_02.mkv" })
+            #expect(ep2.tracks.allSatisfy { !$0.isSelected })
+
+            // 3. With a saved auto-apply preset, newly inspected files get matched tracks + attachments + chapters selected
+            // while previously loaded files keep their existing checkbox state untouched.
+            let animePreset = SelectionPreset(
+                name: "JP Original + Forced ASS + Fonts",
+                rules: [
+                    SelectionRule(trackType: .audio, language: "ja", requiredFlags: [.original]),
+                    SelectionRule(trackType: .subtitles, language: "en", requiredFlags: [.forced], codecQuery: "ASS")
+                ],
+                selectAttachments: true,
+                selectChapters: true,
+                selectTags: false
+            )
+            vm.saveSelectionPreset(animePreset)
+            vm.setAutoApplySelectionPreset(id: animePreset.id)
+
+            await vm.addURLs([file3])
+            #expect(vm.files.count == 3)
+            let ep1After = try #require(vm.files.first { $0.fileName == "Ep_01.mkv" })
+            let ep3After = try #require(vm.files.first { $0.fileName == "Ep_03.mkv" })
+
+            // Existing Ep_01 untouched
+            #expect(ep1After.tracks.allSatisfy { !$0.isSelected })
+            // Newly inspected Ep_03 had preset auto-applied
+            #expect(ep3After.tracks.map(\.isSelected) == [false, true, true])
+            #expect(ep3After.attachments.map(\.isSelected) == [true])
+            #expect(ep3After.extractChapters == true)
+            #expect(vm.hasAnyCheckedItem == true)
+        }
+    }
 }

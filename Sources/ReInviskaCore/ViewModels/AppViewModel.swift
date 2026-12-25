@@ -23,8 +23,10 @@ public final class AppViewModel {
 
     public private(set) var batchExtractItems: [BatchExtractItem] = []
     /// Language (`Audio: eng`, `Subtitles: jpn`) and flag (`Default Audio`, `Default Subtitles`,
-    /// `Forced Subtitles`) rows, computed in the same pass as `batchExtractItems`.
+    /// `Forced Subtitles`, `SDH …`, `Commentary …`, `Original …`) rows, computed in the same pass as `batchExtractItems`.
     public private(set) var batchLanguageFlagItems: [BatchLanguageFlagItem] = []
+    /// Codec rows (`Video: HEVC`, `Audio: TrueHD`, `Subtitles: PGS`, …), computed in the same pass as `batchExtractItems`.
+    public private(set) var batchCodecItems: [BatchCodecItem] = []
     public private(set) var hasAnyCheckedItem: Bool = false
     public private(set) var visibleFilesListRows: [FilesListRow] = []
 
@@ -580,6 +582,12 @@ public final class AppViewModel {
         }
 
         if !addedFiles.isEmpty {
+            // Read the active preset on MainActor after inspection completes so edits/deletions
+            // during inspection are respected without race conditions.
+            if let autoApplyPreset = activeAutoApplySelectionPreset {
+                addedFiles = addedFiles.map { autoApplyPreset.applied(to: $0) }
+            }
+
             if hasCompletedExtraction {
                 var seenPaths: Set<String> = []
                 var replacement = addedFiles.filter { seenPaths.insert($0.canonicalPath).inserted }
@@ -924,7 +932,7 @@ public final class AppViewModel {
         batchLanguageFlagItems.first(where: { $0.key == key })?.selectionState ?? .off
     }
 
-    /// Checks every matching audio/subtitle track across all files (or unchecks them when the row is `.on`)
+    /// Checks every matching audio/subtitle/video track across all files (or unchecks them when the row is `.on`)
     /// in one `files` assignment, so positional rows and Files List checkboxes stay in sync.
     public func toggleBatchLanguageFlagItem(_ key: BatchLanguageFlagKey) {
         let targetState = selectionState(for: key) != .on
@@ -943,6 +951,172 @@ public final class AppViewModel {
         if changed {
             files = updated
         }
+    }
+
+    public func selectionState(for key: BatchCodecKey) -> TriStateSelection {
+        batchCodecItems.first(where: { $0.key == key })?.selectionState ?? .off
+    }
+
+    /// Checks every track matching `key` across all loaded files (or unchecks them when `.on`)
+    /// in one `files` assignment.
+    public func toggleBatchCodecItem(_ key: BatchCodecKey) {
+        let targetState = selectionState(for: key) != .on
+        var updated = files
+        var changed = false
+
+        for fIdx in updated.indices {
+            for tIdx in updated[fIdx].tracks.indices where key.matches(updated[fIdx].tracks[tIdx]) {
+                if updated[fIdx].tracks[tIdx].isSelected != targetState {
+                    updated[fIdx].tracks[tIdx].isSelected = targetState
+                    changed = true
+                }
+            }
+        }
+
+        if changed {
+            files = updated
+        }
+    }
+
+    /// Returns the number of tracks across all loaded files matching `rule`.
+    public func matchingTrackCount(matching rule: SelectionRule) -> Int {
+        guard rule.hasAnyCriterion else { return 0 }
+        var count = 0
+        for file in files {
+            for track in file.tracks where rule.matches(track) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// Computes the tri-state selection of all tracks across loaded files matching `rule`.
+    public func selectionState(matching rule: SelectionRule) -> TriStateSelection {
+        guard rule.hasAnyCriterion else { return .off }
+        var total = 0
+        var selected = 0
+        for file in files {
+            for track in file.tracks where rule.matches(track) {
+                total += 1
+                if track.isSelected { selected += 1 }
+            }
+        }
+        if total == 0 || selected == 0 { return .off }
+        return selected == total ? .on : .mixed
+    }
+
+    /// Toggles all tracks matching `rule` across loaded files in one `files` assignment.
+    public func toggleTracks(matching rule: SelectionRule) {
+        guard rule.hasAnyCriterion else { return }
+        let targetState = selectionState(matching: rule) != .on
+        var updated = files
+        var changed = false
+
+        for fIdx in updated.indices {
+            for tIdx in updated[fIdx].tracks.indices where rule.matches(updated[fIdx].tracks[tIdx]) {
+                if updated[fIdx].tracks[tIdx].isSelected != targetState {
+                    updated[fIdx].tracks[tIdx].isSelected = targetState
+                    changed = true
+                }
+            }
+        }
+
+        if changed {
+            files = updated
+        }
+    }
+
+    /// Returns the number of tracks whose name matches `query` (case-insensitive substring or regex).
+    public func matchingTrackCount(
+        forNameQuery query: String,
+        isRegex: Bool = false,
+        trackType: MKVTrackType? = nil
+    ) -> Int {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        let rule = SelectionRule(trackType: trackType, namePattern: trimmed, isRegex: isRegex)
+        return matchingTrackCount(matching: rule)
+    }
+
+    /// Computes the tri-state selection for tracks whose name matches `query`.
+    public func selectionState(
+        matchingTrackName query: String,
+        isRegex: Bool = false,
+        trackType: MKVTrackType? = nil
+    ) -> TriStateSelection {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .off }
+        let rule = SelectionRule(trackType: trackType, namePattern: trimmed, isRegex: isRegex)
+        return selectionState(matching: rule)
+    }
+
+    /// Toggles tracks whose name matches `query` across all loaded files in one `files` assignment.
+    public func toggleTracks(
+        matchingName query: String,
+        isRegex: Bool = false,
+        trackType: MKVTrackType? = nil
+    ) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let rule = SelectionRule(trackType: trackType, namePattern: trimmed, isRegex: isRegex)
+        toggleTracks(matching: rule)
+    }
+
+    // MARK: - Selection Presets (v1.2.0)
+
+    /// The currently configured auto-apply preset, or `nil` if unset or no longer present.
+    public var activeAutoApplySelectionPreset: SelectionPreset? {
+        guard let presetID = preferences.autoApplySelectionPresetID else { return nil }
+        return preferences.savedSelectionPresets.first { $0.id == presetID }
+    }
+
+    /// Inserts a new preset or updates an existing preset with the same `id`, persisting via `preferences`.
+    public func saveSelectionPreset(_ preset: SelectionPreset) {
+        var updated = preferences
+        if let index = updated.savedSelectionPresets.firstIndex(where: { $0.id == preset.id }) {
+            updated.savedSelectionPresets[index] = preset
+        } else {
+            updated.savedSelectionPresets.append(preset)
+        }
+        preferences = updated
+    }
+
+    /// Deletes the preset with `id` and clears `autoApplySelectionPresetID` if it pointed to that preset.
+    public func deleteSelectionPreset(id: UUID) {
+        var updated = preferences
+        updated.savedSelectionPresets.removeAll { $0.id == id }
+        if updated.autoApplySelectionPresetID == id {
+            updated.autoApplySelectionPresetID = nil
+        }
+        preferences = updated
+    }
+
+    /// Sets the auto-apply preset ID (or `nil` to disable auto-apply). Clears to `nil` if `id` does not exist.
+    public func setAutoApplySelectionPreset(id: UUID?) {
+        var updated = preferences
+        if let id, updated.savedSelectionPresets.contains(where: { $0.id == id }) {
+            updated.autoApplySelectionPresetID = id
+        } else {
+            updated.autoApplySelectionPresetID = nil
+        }
+        preferences = updated
+    }
+
+    /// Applies `preset` across all loaded files in a single `files` assignment.
+    public func applySelectionPreset(_ preset: SelectionPreset) {
+        guard !files.isEmpty else { return }
+        let updated = files.map { preset.applied(to: $0) }
+        if updated != files {
+            files = updated
+        }
+    }
+
+    /// Applies the saved preset matching `id` across all loaded files, if present.
+    public func applySelectionPreset(id: UUID) {
+        guard let preset = preferences.savedSelectionPresets.first(where: { $0.id == id }) else {
+            return
+        }
+        applySelectionPreset(preset)
     }
 
     // MARK: - On-Demand JSON Inspector & Finder Helpers
@@ -1245,6 +1419,9 @@ public final class AppViewModel {
         if summary.languageFlagItems != batchLanguageFlagItems {
             batchLanguageFlagItems = summary.languageFlagItems
         }
+        if summary.codecItems != batchCodecItems {
+            batchCodecItems = summary.codecItems
+        }
         if summary.hasAnyChecked != hasAnyCheckedItem {
             hasAnyCheckedItem = summary.hasAnyChecked
         }
@@ -1328,11 +1505,12 @@ public final class AppViewModel {
     private struct BatchSummary {
         var items: [BatchExtractItem] = []
         var languageFlagItems: [BatchLanguageFlagItem] = []
+        var codecItems: [BatchCodecItem] = []
         var hasAnyChecked = false
     }
 
-    /// Computes `batchExtractItems`, `batchLanguageFlagItems`, and `hasAnyCheckedItem` in a single
-    /// linear pass over all files.
+    /// Computes `batchExtractItems`, `batchLanguageFlagItems`, `batchCodecItems`, and `hasAnyCheckedItem`
+    /// in a single linear pass over all files.
     private static func computeBatchSummary(
         files: [MKVFile],
         detectTagsAndCuesheets: Bool
@@ -1349,6 +1527,8 @@ public final class AppViewModel {
         var maxTrackIndex: [MKVTrackType: Int] = [:]
         var languageFlagTotals: [BatchLanguageFlagKey: Int] = [:]
         var languageFlagSelected: [BatchLanguageFlagKey: Int] = [:]
+        var codecTotals: [BatchCodecKey: Int] = [:]
+        var codecSelected: [BatchCodecKey: Int] = [:]
 
         var chaptersTotal = 0
         var chaptersSelected = 0
@@ -1373,6 +1553,12 @@ public final class AppViewModel {
                     languageFlagTotals[key, default: 0] += 1
                     if track.isSelected {
                         languageFlagSelected[key, default: 0] += 1
+                    }
+                }
+                if let codecKey = BatchCodecKey.key(matching: track) {
+                    codecTotals[codecKey, default: 0] += 1
+                    if track.isSelected {
+                        codecSelected[codecKey, default: 0] += 1
                     }
                 }
                 let slot = TrackSlot(type: track.type, index: track.typeIndex)
@@ -1480,12 +1666,46 @@ public final class AppViewModel {
                 ))
             }
         }
-        for key in [BatchLanguageFlagKey.defaultAudio, .defaultSubtitles, .forcedSubtitles] {
+        let flagOrder: [BatchLanguageFlagKey] = [
+            .defaultAudio,
+            .defaultSubtitles,
+            .forcedSubtitles,
+            .hearingImpaired(type: .audio),
+            .hearingImpaired(type: .subtitles),
+            .hearingImpaired(type: .video),
+            .commentary(type: .audio),
+            .commentary(type: .subtitles),
+            .commentary(type: .video),
+            .original(type: .audio),
+            .original(type: .subtitles),
+            .original(type: .video)
+        ]
+        for key in flagOrder {
             if let total = languageFlagTotals[key], total > 0 {
                 languageFlagItems.append(BatchLanguageFlagItem(
                     key: key,
                     selectionState: triState(selected: languageFlagSelected[key] ?? 0, total: total)
                 ))
+            }
+        }
+
+        var codecItems: [BatchCodecItem] = []
+        for trackType in trackOrder {
+            let labels = codecTotals.keys
+                .filter { $0.type == trackType }
+                .map(\.codecLabel)
+                .sorted { lhs, rhs in
+                    let order = lhs.localizedStandardCompare(rhs)
+                    return order == .orderedSame ? lhs < rhs : order == .orderedAscending
+                }
+            for label in labels {
+                let key = BatchCodecKey(type: trackType, codecLabel: label)
+                if let total = codecTotals[key], total > 0 {
+                    codecItems.append(BatchCodecItem(
+                        key: key,
+                        selectionState: triState(selected: codecSelected[key] ?? 0, total: total)
+                    ))
+                }
             }
         }
 
@@ -1495,7 +1715,12 @@ public final class AppViewModel {
             || tagsSelected > 0
             || attachmentsSelected > 0
 
-        return BatchSummary(items: items, languageFlagItems: languageFlagItems, hasAnyChecked: hasAny)
+        return BatchSummary(
+            items: items,
+            languageFlagItems: languageFlagItems,
+            codecItems: codecItems,
+            hasAnyChecked: hasAny
+        )
     }
 
     // MARK: - Demo Snapshot Mode

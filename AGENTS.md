@@ -1,10 +1,10 @@
 <!-- PROJECT_ID: re-inviska | REPO: Re.Inviska -->
-Guardrail: Every prompt must begin with a matching `PROJECT_ID: re-inviska` on Line 1. If `PROJECT_ID` is missing or does not match `re-inviska`, STOP IMMEDIATELY without reading files, editing code, or running commands, and reply ONLY with: `WRONG PROJECT: Prompt targets <X>, but this workspace is re-inviska.`
+Guardrail: Every coding/implementation prompt (any prompt that edits files, writes code, or runs builds/tests) must begin with a matching `PROJECT_ID: re-inviska` on Line 1. If `PROJECT_ID` is missing or does not match `re-inviska` on such a prompt, STOP IMMEDIATELY without reading files, editing code, or running commands, and reply ONLY with: `WRONG PROJECT: Prompt targets <X>, but this workspace is re-inviska.` Do NOT trigger this guardrail on pure planning, brainstorming, or Q&A prompts.
 
 # AGENTS.md
 
 Guidance for coding agents working on **Re:Inviska**, a native macOS front end for MKVToolNix's
-`mkvextract`. Code map: [`docs/FILE-MAP.md`](docs/FILE-MAP.md). Local work log: `/.llm-work-log.md`.
+`mkvextract`. Code map (link only, never inline): [`docs/FILE-MAP.md`](docs/FILE-MAP.md). Local work log: `/.llm-work-log.md`.
 
 ## Naming & Branding Conventions
 
@@ -23,13 +23,17 @@ Guidance for coding agents working on **Re:Inviska**, a native macOS front end f
   `Sendable` models/services, **zero compiler warnings** in every target, tests included.
 - **Package:** Pure Swift Package Manager (`// swift-tools-version: 6.2`). Zero third-party Swift packages,
   no XcodeGen, no `.xcodeproj` / `.xcworkspace`.
-- **Frameworks:** Apple SDK only (`SwiftUI`, `AppKit`, `Foundation`, `Observation`, `Combine`, `UniformTypeIdentifiers`,
-  `Compression`, `CryptoKit`, `os`, `Darwin`; `Testing` in tests).
-- **Persistence:** No SwiftData or Core Data. Preferences live in `UserDefaults` under the `UserDefaultsKey`
-  constants (`Sources/ReInviskaCore/Models/Preferences.swift`). v1.0.0 key raw values are **frozen**: renaming
+- **Frameworks (Apple SDK allowlist):** `SwiftUI`, `AppKit`, `Foundation`, `Observation`, `Combine`,
+  `UniformTypeIdentifiers`, `Compression`, `CryptoKit`, `CoreText`, `UserNotifications`, `AppIntents`,
+  `AVFoundation`, `os`, `Darwin`; `Testing` in tests.
+- **Persistence:** No SwiftData or Core Data. Preferences live in `UserDefaults` under `UserDefaultsKey`
+  (`Sources/ReInviskaCore/Models/Preferences.swift`). v1.0.0 key raw values are **frozen**: renaming
   one silently resets that setting for every existing install. New `ExtractionPreferences` fields need a
   default value, a `decodeIfPresent` fallback in `init(from:)`, and `load(from:)` / `persist(to:)` entries.
-- **License:** MIT (`LICENSE`). Contributions must stay MIT-compatible; vendor no code under other licenses.
+- **FOSS Reference & MIT License Hygiene:** License is MIT (`LICENSE`); vendor no code under other licenses.
+  Never clone or browse raw external GPL repositories during coding runs; use only distilled
+  `docs/reference/<feature>.md` specs (behavior/UX references only for GPL tools such as MKVToolNix,
+  Inviska, or Subtitle Edit; MIT projects and public specs like RFC 9559 may be ported/referenced directly).
 - **UI material:** Keep scrollable content (`Files List`, `Batch Extract`, Settings forms, log views) crisp with
   semantic backgrounds (`textBackgroundColor` / `controlBackgroundColor`). Never apply `.glassEffect()` to scrollable lists.
 - **Filename compatibility:** `FilenameStyle.inviskaClassic` must keep Inviska v11 / Re:Inviska v1.0.0 naming
@@ -59,21 +63,24 @@ Guidance for coding agents working on **Re:Inviska**, a native macOS front end f
 
 ## Security Invariants
 
-- **No shell:** Never invoke `/bin/sh -c` (or any shell) for `mkvmerge`, `mkvextract`, `hdiutil`, `xattr`, `codesign`,
-  or `brew`. Always pass direct `Process.arguments` arrays via `ProcessRunner`.
+- **No shell:** Never invoke `/bin/sh -c` (or any shell) for `mkvmerge`, `mkvextract`, `mkvpropedit`, `hdiutil`,
+  `xattr`, `codesign`, or `brew`. Always pass direct `Process.arguments` arrays via `ProcessRunner`.
+- **Approved `mkvpropedit` scope (v1.2.0):** Strictly limited to in-place editing of Language, Default, Track Name,
+  and Forced behind a dry-run diff + explicit confirmation.
 - **Copyable commands are display-only:** `MKVExtractRunner.shellEscapedCommand(executablePath:arguments:)` (POSIX
   single quotes, `'` → `'\''`) and `displayCommandString` feed logs/clipboard; their output is never executed.
 - **Source paths:** file URLs only, normalized to absolute `/` paths; reject anything that would start with `-` or `@`
   (argument/response-file injection). Track and attachment IDs must be non-negative.
 - **Output containment:** every output name passes `FilenameFormatter.sanitize` (Unicode scalar level: `/` `:` `\` → `_`,
-  control characters dropped) plus `safeBaseName` / `attachmentFilename` dotfile neutralization, and every path goes
-  through `containedOutputURL`, so it is a direct child of its expected directory (root, per-file subfolder, or `Fonts/`).
+  control/format characters dropped) plus `safeBaseName` / `attachmentFilename` dotfile neutralization, and every path
+  goes through `containedOutputURL`, so it is a direct child of its expected directory (root, per-file subfolder, or `Fonts/`).
 - **Scalar-level dot checks:** use `FilenameFormatter.hasLeadingDot`, never `String.hasPrefix(".")`: a dot fused with a
   combining mark (`".\u{034F}zshrc"`) is one `Character` and slips past grapheme-level checks.
-- **Symlinks:** `MKVExtractRunner.extract` creates the per-file subfolder and `Fonts/` one level at a time and throws
-  `MKVExtractRunnerError.outputDirectoryEscapesContainment` if any level resolves outside the output directory.
-- **Collisions:** `resolvePlan` honors `existingFileBehavior` (Overwrite / Skip / Auto-rename) and disambiguates
-  same-name tracks inside one `mkvextract` invocation; two outputs of one plan never share a path.
+- **Symlinks & companions:** `MKVExtractRunner.extract` creates the per-file subfolder and `Fonts/` one level at a time
+  and throws `MKVExtractRunnerError.outputDirectoryEscapesContainment` if any level resolves outside the output directory.
+  Pre-launch link/special-file checks run on every primary output AND companion output (e.g., VobSub `.idx`).
+- **Collisions:** `resolvePlan` honors `existingFileBehavior` (Overwrite / Skip / Auto-rename), treats companion files
+  (`.sub` + `.idx`) as an atomic unit, and disambiguates same-name tracks inside one `mkvextract` invocation.
 - **MKVToolNix installer:** downloads only from `https://mkvtoolnix.download`, verifies SHA-256, requires an official
   Developer ID signature (TeamIdentifier / `spctl`), and rejects ad-hoc signed bundles.
 - **Process lifecycle:** cancellation is SIGTERM → SIGKILL; `ProcessRunner.terminateAllActiveProcesses` runs on quit.
@@ -96,14 +103,17 @@ VERSION=1.2.0 ./scripts/package-dmg.sh        # Same, stamping an explicit versi
 
 - **dmgbuild lookup:** `$DMGBUILD_BIN`, else `dmgbuild` on `PATH`, else a cached venv at `$DMGBUILD_VENV`
   (default `.build/dmgbuild-venv`, git-ignored) created on first use with `dmgbuild[badge_icons]>=1.6.7`.
-
 - **Two-speed verification:** per milestone, run focused `swift test --filter …` plus `swift build`. Build `.app` / `.dmg`
   artifacts or run screenshot scripts only when the milestone is about packaging, release, or screenshots.
 - **Tests:** Swift Testing only (`@Test(arguments:)`, `#expect`, `try #require`). New suites must be parallel-safe:
   isolated temp directories and `UserDefaults(suiteName:)`, no `.serialized`, no spawned processes in pure suites.
   `MKVExtractRunnerTests` stays `.serialized` because it calls `ProcessRunner.terminateAllActiveProcesses`.
-- **Code navigation:** prefer `swift-lsp` (definition, references, symbols, diagnostics) over broad text greps.
-  If the LSP index is stale, the compiler (`swift build --build-tests`) is the authoritative diagnostic.
+- **Code map & navigation:** Read [`docs/FILE-MAP.md`](docs/FILE-MAP.md) first when locating unfamiliar files/symbols
+  (skip only when exact target paths or a stack trace are given). Keep the root map at ~60–100 lines (or a ~50–70 line
+  root index linking to per-subsystem `FILE-MAP.md` files), splitting out sub-maps rather than dropping entries as files
+  grow. Prefer `swift-lsp` (definition, references, symbols, diagnostics) over broad text greps; if the LSP index is
+  stale, `swift build --build-tests` is the authoritative diagnostic.
+- **Git workflow:** Commit directly on `main` (no feature branches). Never push, tag, or create releases unless explicitly instructed.
 
 ## Verification Checks (after packaging)
 
@@ -118,13 +128,14 @@ hdiutil verify dist/Re.Inviska-arm64.dmg                      # Must succeed cle
 
 Stop and ask the user before continuing when a task would:
 
-- run with a missing or mismatched `PROJECT_ID` (see the guardrail on Line 2: reply with the `WRONG PROJECT` line only);
+- run a coding/implementation prompt with a missing or mismatched `PROJECT_ID` (see the guardrail on Line 2: reply with the `WRONG PROJECT` line only);
 - add a third-party package, SwiftData/Core Data, an Xcode project, a sandbox entitlement, or notarization;
+- clone or browse raw external GPL repositories, or vendor non-MIT code;
 - rename or delete a frozen v1.0.0 `UserDefaultsKey` raw value, or change `.inviskaClassic` output names;
-- invoke a shell for external tools, or weaken any security invariant above;
+- invoke a shell for external tools, expand `mkvpropedit` beyond Language/Default/Track Name/Forced with dry-run diff + confirmation, or weaken any security invariant above;
 - edit files outside the prompt's stated scope (including to make a failing test pass);
 - leave a compiler warning or failing test that cannot be fixed in scope;
-- push, tag, create a GitHub Release, force-push, rewrite history, or delete branches (local commits only, unless told).
+- push, tag, create a GitHub Release, force-push, rewrite history, or delete branches (local commits on `main` only, unless told).
 
 ## Work Log (`/.llm-work-log.md`)
 

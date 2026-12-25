@@ -23,14 +23,42 @@ public enum ToolInstallState: Equatable, Sendable {
     }
 }
 
+/// Parsed `(major, minor, patch)` version of an installed MKVToolNix CLI (`mkvmerge` / `mkvextract`).
+public struct MKVToolNixVersion: Equatable, Hashable, Comparable, Sendable, CustomStringConvertible {
+    public let major: Int
+    public let minor: Int
+    public let patch: Int
+
+    public init(major: Int, minor: Int, patch: Int = 0) {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+    }
+
+    public var tuple: (major: Int, minor: Int, patch: Int) {
+        (major, minor, patch)
+    }
+
+    public var description: String {
+        "\(major).\(minor).\(patch)"
+    }
+
+    public static func < (lhs: MKVToolNixVersion, rhs: MKVToolNixVersion) -> Bool {
+        (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+    }
+}
+
 public struct ToolDiscoveryResult: Equatable, Sendable {
     public let mkvmergeURL: URL?
     public let mkvextractURL: URL?
     public let source: ToolSource
     public let installedVersion: String?
+    public let parsedVersion: MKVToolNixVersion?
     public let mkvmergeVersionLine: String?
     public let mkvextractVersionLine: String?
     public let homebrewAvailable: Bool
+    public let isVersionSupported: Bool
+    public let versionWarning: String?
 
     public init(
         mkvmergeURL: URL?,
@@ -39,15 +67,37 @@ public struct ToolDiscoveryResult: Equatable, Sendable {
         installedVersion: String?,
         mkvmergeVersionLine: String? = nil,
         mkvextractVersionLine: String? = nil,
-        homebrewAvailable: Bool = false
+        homebrewAvailable: Bool = false,
+        parsedVersion: MKVToolNixVersion? = nil,
+        isVersionSupported: Bool? = nil,
+        versionWarning: String? = nil
     ) {
+        let toolsPresent = mkvmergeURL != nil || mkvextractURL != nil
+        let evaluated = ToolDiscoveryService.evaluateVersion(
+            mkvmergeVersionLine: mkvmergeVersionLine,
+            mkvextractVersionLine: mkvextractVersionLine,
+            installedVersion: installedVersion,
+            toolsPresent: toolsPresent
+        )
+        let resolvedVersion = parsedVersion ?? evaluated.parsedVersion
+        let resolvedSupported = isVersionSupported
+            ?? (toolsPresent ? resolvedVersion.map(ToolDiscoveryService.isVersionSupported) ?? false : false)
+        let resolvedWarning = versionWarning
+            ?? (isVersionSupported == true ? nil : ToolDiscoveryService.versionWarning(
+                for: resolvedVersion,
+                toolsPresent: toolsPresent
+            ))
+
         self.mkvmergeURL = mkvmergeURL
         self.mkvextractURL = mkvextractURL
         self.source = source
         self.installedVersion = installedVersion
+        self.parsedVersion = resolvedVersion
         self.mkvmergeVersionLine = mkvmergeVersionLine
         self.mkvextractVersionLine = mkvextractVersionLine
         self.homebrewAvailable = homebrewAvailable
+        self.isVersionSupported = resolvedSupported
+        self.versionWarning = resolvedWarning
     }
 
     public var isReady: Bool {

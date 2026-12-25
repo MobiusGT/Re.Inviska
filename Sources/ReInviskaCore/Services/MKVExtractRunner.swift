@@ -4,17 +4,23 @@ import os
 public struct ResolvedExtractionCommand: Equatable, Sendable {
     public let arguments: [String]
     public let outputFiles: [URL]
+    public let companionOutputFiles: [URL]
     public let skippedFiles: [URL]
     public let requiresFontsSubfolder: Bool
+
+    /// Every file path `mkvextract` will write or touch, including implicit companion files (e.g., VobSub `.idx`).
+    public var allOutputFiles: [URL] {
+        outputFiles + companionOutputFiles
+    }
 
     public var hasWork: Bool {
         !outputFiles.isEmpty && arguments.count > 2
     }
 
-    /// Unique parent directories of `outputFiles`, parents before children, which `extract`
+    /// Unique parent directories of `allOutputFiles`, parents before children, which `extract`
     /// creates before launching `mkvextract` (per-file subfolder, `Fonts/`).
     public var requiredDirectories: [URL] {
-        let paths = Set(outputFiles.map { $0.deletingLastPathComponent().standardizedFileURL.path })
+        let paths = Set(allOutputFiles.map { $0.deletingLastPathComponent().standardizedFileURL.path })
         return paths
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
             .sorted { lhs, rhs in
@@ -27,11 +33,13 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
     public init(
         arguments: [String],
         outputFiles: [URL],
+        companionOutputFiles: [URL] = [],
         skippedFiles: [URL],
         requiresFontsSubfolder: Bool
     ) {
         self.arguments = arguments
         self.outputFiles = outputFiles
+        self.companionOutputFiles = companionOutputFiles
         self.skippedFiles = skippedFiles
         self.requiresFontsSubfolder = requiresFontsSubfolder
     }
@@ -108,6 +116,7 @@ public struct MKVExtractRunner: Sendable {
 
         var args: [String] = [sourcePath, "--gui-mode"]
         var outputFiles: [URL] = []
+        var companionOutputFiles: [URL] = []
         var skippedFiles: [URL] = []
         var reservedPaths: Set<String> = []
         var needsFontsFolder = false
@@ -121,7 +130,7 @@ public struct MKVExtractRunner: Sendable {
                   name != "..",
                   !FilenameFormatter.hasLeadingDot(name),
                   !name.unicodeScalars.contains("/"),
-                  !name.unicodeScalars.contains("\0") else {
+                  !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 return false
             }
             return standardized.deletingLastPathComponent().standardizedFileURL.path
@@ -137,28 +146,57 @@ public struct MKVExtractRunner: Sendable {
             )
         }
 
-        func resolveTarget(_ targetURL: URL, expectedDirectory: URL) -> URL? {
+        /// Resolves a primary output together with any implicit companion outputs (e.g. VobSub `.sub` + `.idx`)
+        /// as an atomic unit across both disk checks and APFS case-folded in-batch reservations.
+        func resolveUnit(
+            _ targetURL: URL,
+            expectedDirectory: URL,
+            companionExtensions: [String] = []
+        ) -> (primary: URL, companions: [URL])? {
             let standardizedTarget = URL(fileURLWithPath: targetURL.path, isDirectory: false).standardizedFileURL
-            guard isContained(standardizedTarget, in: expectedDirectory) else {
+            let initialCompanions = Self.companionURLs(for: standardizedTarget, companionExtensions: companionExtensions)
+            let initialUnit = [standardizedTarget] + initialCompanions
+            guard initialUnit.allSatisfy({ isContained($0, in: expectedDirectory) }) else {
                 return nil
             }
-            let key = collisionKey(standardizedTarget.path)
-            let reserved = reservedPaths.contains(key)
-            if behavior == .skip && (reserved || fileExists(standardizedTarget)) {
+
+            let initialKeys = initialUnit.map { collisionKey($0.path) }
+            let anyReserved = initialKeys.contains { reservedPaths.contains($0) }
+            let anyExistsOnDisk = initialUnit.contains { fileExists($0) }
+
+            if behavior == .skip && (anyReserved || anyExistsOnDisk) {
                 skippedFiles.append(standardizedTarget)
                 return nil
             }
-            // Overwrite applies to existing files, never to another output in this invocation.
-            if reserved || behavior == .autoRename {
-                let unique = FilenameFormatter.uniqueOutputURL(for: standardizedTarget) {
-                    reservedPaths.contains(collisionKey($0.path)) || fileExists($0)
+
+            // Overwrite applies to existing files on disk, never to another output (or companion) in this invocation.
+            if anyReserved || behavior == .autoRename {
+                let uniquePrimary = FilenameFormatter.uniqueOutputURL(for: standardizedTarget) { candidatePrimary in
+                    let candidateUnit = [candidatePrimary]
+                        + Self.companionURLs(for: candidatePrimary, companionExtensions: companionExtensions)
+                    return candidateUnit.contains { url in
+                        reservedPaths.contains(collisionKey(url.path)) || fileExists(url)
+                    }
                 }
-                guard isContained(unique, in: expectedDirectory) else { return nil }
-                reservedPaths.insert(collisionKey(unique.path))
-                return unique
+                let uniqueCompanions = Self.companionURLs(for: uniquePrimary, companionExtensions: companionExtensions)
+                let finalUnit = [uniquePrimary] + uniqueCompanions
+                guard finalUnit.allSatisfy({ isContained($0, in: expectedDirectory) }) else {
+                    return nil
+                }
+                for url in finalUnit {
+                    reservedPaths.insert(collisionKey(url.path))
+                }
+                return (uniquePrimary, uniqueCompanions)
             }
-            reservedPaths.insert(key)
-            return standardizedTarget
+
+            for key in initialKeys {
+                reservedPaths.insert(key)
+            }
+            return (standardizedTarget, initialCompanions)
+        }
+
+        func resolveTarget(_ targetURL: URL, expectedDirectory: URL) -> URL? {
+            resolveUnit(targetURL, expectedDirectory: expectedDirectory)?.primary
         }
 
         let validTracks = plan.selectedTracks.filter { $0.id >= 0 }
@@ -171,14 +209,25 @@ public struct MKVExtractRunner: Sendable {
                 preferences: plan.preferences
             )
             for (track, filename) in zip(validTracks, trackFilenames) {
+                let mapping = CodecExtensionMapper.mapping(for: track)
                 let targetURL = FilenameFormatter.containedOutputURL(
                     in: outDir,
                     fileName: filename,
-                    fallbackFileName: "track_\(track.id).\(CodecExtensionMapper.fileExtension(for: track.codecID))"
+                    fallbackFileName: "track_\(track.id).\(mapping.fileExtension)"
                 )
-                if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
-                    outputFiles.append(resolved)
-                    trackSpecs.append("\(track.id):\(resolved.path)")
+                if let resolved = resolveUnit(
+                    targetURL,
+                    expectedDirectory: outDir,
+                    companionExtensions: mapping.companionExtensions
+                ) {
+                    outputFiles.append(resolved.primary)
+                    companionOutputFiles.append(contentsOf: resolved.companions)
+                    // In mkvextract `tracks` mode, `--raw` applies only to the immediately following
+                    // `TID:dest` spec, so emit it per unknown-fallback track without affecting known tracks.
+                    if mapping.requiresRawMode {
+                        trackSpecs.append("--raw")
+                    }
+                    trackSpecs.append("\(track.id):\(resolved.primary.path)")
                 }
             }
             if !trackSpecs.isEmpty {
@@ -306,20 +355,35 @@ public struct MKVExtractRunner: Sendable {
         return ResolvedExtractionCommand(
             arguments: args,
             outputFiles: outputFiles,
+            companionOutputFiles: companionOutputFiles,
             skippedFiles: skippedFiles,
             requiresFontsSubfolder: needsFontsFolder
         )
     }
 
-    // Case-insensitive APFS also equates names such as Straße and STRASSE.
+    /// Computes implicit companion output URLs (e.g., `X.idx` for `X.sub`) in the same directory as `primaryURL`.
+    public static func companionURLs(for primaryURL: URL, companionExtensions: [String]) -> [URL] {
+        guard !companionExtensions.isEmpty else { return [] }
+        let standardized = URL(fileURLWithPath: primaryURL.path, isDirectory: false).standardizedFileURL
+        let directory = standardized.deletingLastPathComponent()
+        let stem = standardized.deletingPathExtension().lastPathComponent
+        guard !stem.isEmpty else { return [] }
+        return companionExtensions.map { ext in
+            directory.appendingPathComponent("\(stem).\(ext)", isDirectory: false).standardizedFileURL
+        }
+    }
+
+    // Case-insensitive APFS also equates names such as Straße and STRASSE; Swift String hashing
+    // and equality also unify canonically equivalent NFC/NFD pairs (e.g. Café vs Cafe\u{0301}).
     private static func collisionKey(_ path: String) -> String {
         path.folding(options: .caseInsensitive, locale: nil)
     }
 
-    /// Track filenames for `tracks` in order, none sharing a name within this one invocation.
-    /// A track whose name is already taken (compared case-insensitively, as on default APFS)
-    /// is renamed with a `track<id>` disambiguator, then `track<id>_2`, `track<id>_3`, …;
-    /// the first track keeps the plain name, so the result depends only on the input order.
+    /// Track filenames for `tracks` in order, none sharing a primary or companion name within this
+    /// one invocation. A track whose primary or companion name is already taken (compared case-insensitively
+    /// and canonically, as on default APFS) is renamed with a `track<id>` disambiguator, then
+    /// `track<id>_2`, `track<id>_3`, …; the first track keeps the plain name, so the result depends
+    /// only on the input order.
     static func disambiguatedTrackFilenames(
         baseName: String,
         tracks: [MKVTrack],
@@ -329,14 +393,26 @@ public struct MKVExtractRunner: Sendable {
         var filenames: [String] = []
         filenames.reserveCapacity(tracks.count)
 
+        func unitKeys(for filename: String, companionExtensions: [String]) -> [String] {
+            var keys = [collisionKey(filename)]
+            guard !companionExtensions.isEmpty else { return keys }
+            let stem = (filename as NSString).deletingPathExtension
+            for ext in companionExtensions {
+                keys.append(collisionKey("\(stem).\(ext)"))
+            }
+            return keys
+        }
+
         for track in tracks {
+            let companions = CodecExtensionMapper.mapping(for: track).companionExtensions
             var filename = FilenameFormatter.trackFilename(
                 baseName: baseName,
                 track: track,
                 preferences: preferences
             )
+            var candidateKeys = unitKeys(for: filename, companionExtensions: companions)
             var attempt = 1
-            while !usedKeys.insert(collisionKey(filename)).inserted {
+            while candidateKeys.contains(where: { usedKeys.contains($0) }) {
                 let disambiguator = attempt == 1 ? "track\(track.id)" : "track\(track.id)_\(attempt)"
                 filename = FilenameFormatter.trackFilename(
                     baseName: baseName,
@@ -344,7 +420,11 @@ public struct MKVExtractRunner: Sendable {
                     preferences: preferences,
                     disambiguator: disambiguator
                 )
+                candidateKeys = unitKeys(for: filename, companionExtensions: companions)
                 attempt += 1
+            }
+            for key in candidateKeys {
+                usedKeys.insert(key)
             }
             filenames.append(filename)
         }
@@ -478,9 +558,31 @@ public struct MKVExtractRunner: Sendable {
         for directory in resolved.requiredDirectories {
             try Self.createContainedDirectory(directory, within: normalizedOutDir)
         }
-        // Inspect the final directory entry without following it. A dangling symlink
-        // also passes fileExists and can redirect even a new auto-renamed output.
+        // Inspect every primary AND companion destination without following symlinks.
+        // A dangling symlink also passes fileExists and can redirect even a new auto-renamed output.
+        var seenCheckPaths: Set<String> = []
+        var destinationsToCheck: [URL] = []
+        for file in resolved.allOutputFiles {
+            let standardized = file.standardizedFileURL
+            if seenCheckPaths.insert(standardized.path).inserted {
+                destinationsToCheck.append(standardized)
+            }
+        }
+        // Defensively check companion destinations derived from primary output extensions too,
+        // even if a caller supplied a manually constructed ResolvedExtractionCommand.
         for file in resolved.outputFiles {
+            let companions = Self.companionURLs(
+                for: file,
+                companionExtensions: CodecExtensionMapper.companionExtensions(forExtension: file.pathExtension)
+            )
+            for companion in companions {
+                if seenCheckPaths.insert(companion.path).inserted {
+                    destinationsToCheck.append(companion)
+                }
+            }
+        }
+
+        for file in destinationsToCheck {
             do {
                 let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
                 guard attributes[.type] as? FileAttributeType == .typeRegular,

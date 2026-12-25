@@ -178,4 +178,201 @@ struct MKVMergeInspectorTests {
         #expect(file.tracks.count == 1)
         #expect(file.rawJSON.isEmpty)
     }
+
+    @Test("Decodes all 7 Matroska track flags, enabled_track, and rich -J metadata (string and integer tags)")
+    func decodesAllFlagsAndRichMetadata() throws {
+        let wvc1PrivateData = "2800000080070000380400000100180057564331" + String(repeating: "00", count: 20)
+        let divxPrivateData = "2800000080070000380400000100180044495658" + String(repeating: "00", count: 20)
+        let json = """
+        {
+          "container": { "recognized": true, "supported": true, "type": "Matroska" },
+          "tracks": [
+            {
+              "id": 0,
+              "type": "video",
+              "codec": "VFW VC-1",
+              "properties": {
+                "codec_id": "V_MS/VFW/FOURCC",
+                "codec_private_data": "\(wvc1PrivateData)",
+                "default_track": true,
+                "forced_track": false,
+                "flag_hearing_impaired": false,
+                "flag_commentary": false,
+                "flag_original": true,
+                "flag_visual_impaired": false,
+                "flag_text_descriptions": false,
+                "enabled_track": true,
+                "pixel_dimensions": "1920x1080",
+                "default_duration": 41708333,
+                "tag_number_of_bytes": "5481920441",
+                "tag_bps": "24850000",
+                "tag_duration": "00:29:24.800000000"
+              }
+            },
+            {
+              "id": 1,
+              "type": "audio",
+              "codec": "AC-3",
+              "properties": {
+                "codec_id": "A_AC3",
+                "default_track": false,
+                "forced_track": false,
+                "flag_hearing_impaired": false,
+                "flag_commentary": true,
+                "flag_original": false,
+                "flag_visual_impaired": true,
+                "flag_text_descriptions": false,
+                "enabled_track": false,
+                "audio_channels": 6,
+                "audio_sampling_frequency": 48000,
+                "default_duration": 32000000,
+                "tag_number_of_bytes": 141120000,
+                "tag_bps": 640000,
+                "tag_duration": "00:29:24.000000000"
+              }
+            },
+            {
+              "id": 2,
+              "type": "subtitles",
+              "codec": "SubRip/SRT",
+              "properties": {
+                "codec_id": "S_TEXT/UTF8",
+                "default_track": true,
+                "forced_track": true,
+                "flag_hearing_impaired": true,
+                "flag_commentary": true,
+                "flag_original": true,
+                "flag_visual_impaired": true,
+                "flag_text_descriptions": true,
+                "enabled_track": true,
+                "tag_number_of_bytes": "not-a-number",
+                "tag_bps": ""
+              }
+            },
+            {
+              "id": 3,
+              "type": "video",
+              "codec": "VFW DivX",
+              "properties": {
+                "codec_id": "V_MS/VFW/FOURCC",
+                "codec_private_data": "\(divxPrivateData)"
+              }
+            }
+          ]
+        }
+        """
+
+        let file = try MKVMergeInspector.decodeJSON(
+            Data(json.utf8),
+            fileURL: URL(fileURLWithPath: "/Videos/Rich.mkv"),
+            includeRawJSON: false
+        )
+        try #require(file.tracks.count == 4)
+
+        // Track 0: VFW WVC1 video with string tag stats
+        let video = file.tracks[0]
+        #expect(video.isDefault == true)
+        #expect(video.isForced == false)
+        #expect(video.isOriginal == true)
+        #expect(video.isEnabled == true)
+        #expect(video.isHearingImpaired == false)
+        #expect(video.isCommentary == false)
+        #expect(video.isVisualImpaired == false)
+        #expect(video.isTextDescriptions == false)
+        #expect(video.pixelDimensions == "1920x1080")
+        #expect(video.defaultDuration == 41_708_333)
+        #expect(video.tagNumberOfBytes == 5_481_920_441)
+        #expect(video.tagBPS == 24_850_000)
+        #expect(video.tagDuration == "00:29:24.800000000")
+        #expect(video.codecPrivateData == wvc1PrivateData)
+        #expect(video.vfwFourCC == "WVC1")
+        #expect(CodecExtensionMapper.fileExtension(for: video) == "vc1")
+
+        // Track 1: Audio with integer tag stats and enabled_track == false
+        let audio = file.tracks[1]
+        #expect(audio.isCommentary == true)
+        #expect(audio.isVisualImpaired == true)
+        #expect(audio.isEnabled == false)
+        #expect(audio.audioChannels == 6)
+        #expect(audio.audioSamplingFrequency == 48_000)
+        #expect(audio.defaultDuration == 32_000_000)
+        #expect(audio.tagNumberOfBytes == 141_120_000)
+        #expect(audio.tagBPS == 640_000)
+        #expect(audio.tagDuration == "00:29:24.000000000")
+        #expect(audio.vfwFourCC == nil)
+
+        // Track 2: All 7 Matroska flags set; unparseable tag numbers degrade gracefully to nil
+        let subs = file.tracks[2]
+        #expect(subs.isDefault == true)
+        #expect(subs.isForced == true)
+        #expect(subs.isHearingImpaired == true)
+        #expect(subs.isCommentary == true)
+        #expect(subs.isOriginal == true)
+        #expect(subs.isVisualImpaired == true)
+        #expect(subs.isTextDescriptions == true)
+        #expect(subs.isEnabled == true)
+        #expect(subs.tagNumberOfBytes == nil)
+        #expect(subs.tagBPS == nil)
+        #expect(subs.audioChannels == nil)
+        #expect(subs.pixelDimensions == nil)
+
+        // Track 3: VFW non-VC-1 FourCC (DIVX) with absent optional fields and default isEnabled == true
+        let divx = file.tracks[3]
+        #expect(divx.vfwFourCC == "DIVX")
+        #expect(CodecExtensionMapper.fileExtension(for: divx) == "avi")
+        #expect(divx.isEnabled == true)
+        #expect(divx.isDefault == false)
+        #expect(divx.tagNumberOfBytes == nil)
+        #expect(divx.audioChannels == nil)
+        #expect(divx.audioSamplingFrequency == nil)
+        #expect(divx.pixelDimensions == nil)
+        #expect(divx.defaultDuration == nil)
+        #expect(divx.tagBPS == nil)
+        #expect(divx.tagDuration == nil)
+    }
+
+    @Test(
+        "Each individual Matroska flag maps strictly to its own MKVTrack property",
+        arguments: [
+            "default_track",
+            "forced_track",
+            "flag_hearing_impaired",
+            "flag_commentary",
+            "flag_original",
+            "flag_visual_impaired",
+            "flag_text_descriptions"
+        ]
+    )
+    func individualFlagMapping(flagKey: String) throws {
+        let json = """
+        {
+          "container": { "recognized": true, "supported": true, "type": "Matroska" },
+          "tracks": [
+            {
+              "id": 0,
+              "type": "subtitles",
+              "codec": "SRT",
+              "properties": {
+                "codec_id": "S_TEXT/UTF8",
+                "\(flagKey)": true
+              }
+            }
+          ]
+        }
+        """
+        let file = try MKVMergeInspector.decodeJSON(
+            Data(json.utf8),
+            fileURL: URL(fileURLWithPath: "/tmp/flag.mkv"),
+            includeRawJSON: false
+        )
+        let track = try #require(file.tracks.first)
+        #expect(track.isDefault == (flagKey == "default_track"))
+        #expect(track.isForced == (flagKey == "forced_track"))
+        #expect(track.isHearingImpaired == (flagKey == "flag_hearing_impaired"))
+        #expect(track.isCommentary == (flagKey == "flag_commentary"))
+        #expect(track.isOriginal == (flagKey == "flag_original"))
+        #expect(track.isVisualImpaired == (flagKey == "flag_visual_impaired"))
+        #expect(track.isTextDescriptions == (flagKey == "flag_text_descriptions"))
+        #expect(track.isEnabled == true)
+    }
 }

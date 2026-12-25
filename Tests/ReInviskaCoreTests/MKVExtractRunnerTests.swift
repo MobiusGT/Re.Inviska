@@ -947,4 +947,380 @@ struct ParallelMKVExtractRunnerTests {
         '3:/Out/Director'\\''s Cut $(id)_track3.eng.forced.srt'
         """)
     }
+
+    // MARK: v1.2.0 Wave 1 — Unknown --raw, VobSub companion atomicity, link guard & edge cases
+
+    private static func vobsub(
+        _ id: Int,
+        language: String = "eng",
+        name: String? = nil,
+        forced: Bool = false
+    ) -> MKVTrack {
+        MKVTrack(
+            id: id,
+            type: .subtitles,
+            typeIndex: id,
+            codec: "VobSub",
+            codecID: "S_VOBSUB",
+            trackName: name,
+            language: language,
+            isForced: forced,
+            isSelected: true
+        )
+    }
+
+    private static func unknownTrack(_ id: Int, codecID: String = "X_CUSTOM/UNKNOWN") -> MKVTrack {
+        MKVTrack(
+            id: id,
+            type: .other,
+            typeIndex: 1,
+            codec: "Custom",
+            codecID: codecID,
+            isSelected: true
+        )
+    }
+
+    @Test("Emits per-track --raw only for unknown .bin tracks without affecting known tracks")
+    func unknownRawModeCommandGeneration() {
+        let wvc1Hex = "2800000080070000380400000100180057564331" + String(repeating: "00", count: 20)
+        let divxHex = "2800000080070000380400000100180044495658" + String(repeating: "00", count: 20)
+
+        let tracks = [
+            MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "VFW VC-1", codecID: "V_MS/VFW/FOURCC", codecPrivateData: wvc1Hex, isSelected: true),
+            Self.unknownTrack(1, codecID: "X_PROPRIETARY/FOO"),
+            Self.subtitle(2, language: "eng"),
+            Self.unknownTrack(3, codecID: ""),
+            MKVTrack(id: 4, type: .video, typeIndex: 2, codec: "VFW DivX", codecID: "V_MS/VFW/FOURCC", codecPrivateData: divxHex, isSelected: true)
+        ]
+
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: tracks, preferences: ExtractionPreferences()),
+            fileExists: { _ in false }
+        )
+
+        #expect(resolved.arguments == [
+            "/Videos/Episode_01.mkv",
+            "--gui-mode",
+            "tracks",
+            "0:/Out/Episode_01_track0.vc1",
+            "--raw",
+            "1:/Out/Episode_01_track1.bin",
+            "2:/Out/Episode_01_track2.eng.srt",
+            "--raw",
+            "3:/Out/Episode_01_track3.bin",
+            "4:/Out/Episode_01_track4.avi"
+        ])
+    }
+
+    @Test("VobSub Skip policy skips the track when either .sub or .idx already exists")
+    func vobsubSkipAtomicCollision() {
+        let prefs = ExtractionPreferences(existingFileBehavior: .skip)
+        let plan = Self.plan(tracks: [Self.vobsub(3)], preferences: prefs)
+
+        // Only .idx exists on disk -> must skip cleanly (never overwrite existing .idx)
+        let idxOnlyExisting: Set<String> = ["/Out/Episode_01_track3.eng.idx"]
+        let skipOnIdx = MKVExtractRunner.resolvePlan(plan) { idxOnlyExisting.contains($0.path) }
+        #expect(skipOnIdx.hasWork == false)
+        #expect(skipOnIdx.arguments.isEmpty)
+        #expect(skipOnIdx.outputFiles.isEmpty)
+        #expect(skipOnIdx.companionOutputFiles.isEmpty)
+        #expect(skipOnIdx.skippedFiles.map(\.path) == ["/Out/Episode_01_track3.eng.sub"])
+
+        // Only .sub exists on disk -> must skip cleanly
+        let subOnlyExisting: Set<String> = ["/Out/Episode_01_track3.eng.sub"]
+        let skipOnSub = MKVExtractRunner.resolvePlan(plan) { subOnlyExisting.contains($0.path) }
+        #expect(skipOnSub.hasWork == false)
+        #expect(skipOnSub.skippedFiles.map(\.path) == ["/Out/Episode_01_track3.eng.sub"])
+
+        // Neither exists -> emits .sub primary and tracks .idx companion
+        let neitherExists = MKVExtractRunner.resolvePlan(plan) { _ in false }
+        #expect(neitherExists.hasWork == true)
+        #expect(neitherExists.outputFiles.map(\.path) == ["/Out/Episode_01_track3.eng.sub"])
+        #expect(neitherExists.companionOutputFiles.map(\.path) == ["/Out/Episode_01_track3.eng.idx"])
+        #expect(neitherExists.allOutputFiles.map(\.path) == [
+            "/Out/Episode_01_track3.eng.sub",
+            "/Out/Episode_01_track3.eng.idx"
+        ])
+    }
+
+    @Test("VobSub Auto-rename advances past leftover .idx/.sub files and reserves both paths")
+    func vobsubAutoRenameAtomicCollision() {
+        let prefs = ExtractionPreferences(
+            extractAttachmentsToFontsFolder: false,
+            existingFileBehavior: .autoRename,
+            filenameStyle: .mediaServer
+        )
+        // Base has leftover .idx, (1) has .sub, (2) has leftover .idx -> must advance to (3) for BOTH .sub and .idx
+        let existing: Set<String> = [
+            "/Out/Episode_01.eng.idx",
+            "/Out/Episode_01.eng (1).sub",
+            "/Out/Episode_01.eng (2).idx"
+        ]
+        // Include an attachment whose name matches the newly chosen companion (case-insensitively)
+        let collidingAttachment = MKVAttachment(id: 9, fileName: "EPISODE_01.ENG (3).IDX", isSelected: true)
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [Self.vobsub(3)], attachments: [collidingAttachment], preferences: prefs),
+            fileExists: { existing.contains($0.path) }
+        )
+
+        #expect(resolved.hasWork == true)
+        #expect(resolved.arguments.contains("3:/Out/Episode_01.eng (3).sub"))
+        #expect(resolved.companionOutputFiles.map(\.path) == ["/Out/Episode_01.eng (3).idx"])
+        // Attachment must not collide with the reserved VobSub companion .idx
+        #expect(resolved.arguments.contains("9:/Out/EPISODE_01.ENG (3) (1).IDX"))
+    }
+
+    @Test("VobSub Overwrite allows regular-file overwrites while preventing intra-batch companion collisions")
+    func vobsubOverwriteAndIntraBatchReservation() {
+        let prefs = ExtractionPreferences(
+            extractAttachmentsToFontsFolder: false,
+            existingFileBehavior: .overwrite,
+            filenameStyle: .mediaServer
+        )
+        let existing: Set<String> = [
+            "/Out/Episode_01.eng.sub",
+            "/Out/Episode_01.eng.idx"
+        ]
+        let attachment = MKVAttachment(id: 5, fileName: "episode_01.eng.IDX", isSelected: true)
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [Self.vobsub(3), Self.vobsub(4)], attachments: [attachment], preferences: prefs),
+            fileExists: { existing.contains($0.path) }
+        )
+
+        // Track 3 keeps plain name (overwriting disk), track 4 disambiguates, attachment dodges reserved .idx
+        #expect(resolved.arguments.contains("3:/Out/Episode_01.eng.sub"))
+        #expect(resolved.arguments.contains("4:/Out/Episode_01_track4.eng.sub"))
+        #expect(resolved.companionOutputFiles.map(\.path) == [
+            "/Out/Episode_01.eng.idx",
+            "/Out/Episode_01_track4.eng.idx"
+        ])
+        #expect(resolved.arguments.contains("5:/Out/episode_01.eng (1).IDX"))
+    }
+
+    @Test("Filesystem VobSub tests verify Skip and Auto-rename against real leftover .idx files")
+    func vobsubFilesystemCollisionPolicies() throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("reinviska-vobsub-fs-\(UUID().uuidString)", isDirectory: true)
+        let outDir = workDir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let leftoverIdx = outDir.appendingPathComponent("Episode_01_track3.eng.idx")
+        try Data("existing idx".utf8).write(to: leftoverIdx)
+
+        let source = workDir.appendingPathComponent("Episode_01.mkv")
+        let skipPlan = ExtractionPlan(
+            sourceURL: source,
+            outputDirectory: outDir,
+            selectedTracks: [Self.vobsub(3)],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: false,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: ExtractionPreferences(existingFileBehavior: .skip)
+        )
+        let skipped = MKVExtractRunner.resolvePlan(skipPlan)
+        #expect(skipped.hasWork == false)
+        #expect(skipped.skippedFiles.map(\.lastPathComponent) == ["Episode_01_track3.eng.sub"])
+
+        let renamePlan = ExtractionPlan(
+            sourceURL: source,
+            outputDirectory: outDir,
+            selectedTracks: [Self.vobsub(3)],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: false,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: ExtractionPreferences(existingFileBehavior: .autoRename)
+        )
+        let renamed = MKVExtractRunner.resolvePlan(renamePlan)
+        #expect(renamed.hasWork == true)
+        #expect(renamed.outputFiles.map(\.lastPathComponent) == ["Episode_01_track3.eng (1).sub"])
+        #expect(renamed.companionOutputFiles.map(\.lastPathComponent) == ["Episode_01_track3.eng (1).idx"])
+    }
+
+    @Test(
+        "Pre-launch link guard rejects unsafe companion .idx files before launching mkvextract",
+        arguments: ["symlink", "dangling", "hard", "directory"]
+    )
+    func vobsubCompanionLinkGuard(_ kind: String) async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("reinviska-vobsub-link-\(UUID().uuidString)", isDirectory: true)
+        let outDir = work.appendingPathComponent("out", isDirectory: true)
+        let outside = work.appendingPathComponent("outside.txt")
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        let idxURL = outDir.appendingPathComponent("Episode_01_track3.eng.idx")
+        switch kind {
+        case "symlink":
+            try Data("secret".utf8).write(to: outside)
+            try fm.createSymbolicLink(at: idxURL, withDestinationURL: outside)
+        case "dangling":
+            try fm.createSymbolicLink(at: idxURL, withDestinationURL: outside)
+        case "hard":
+            try Data("secret".utf8).write(to: outside)
+            try fm.linkItem(at: outside, to: idxURL)
+        case "directory":
+            try fm.createDirectory(at: idxURL, withIntermediateDirectories: false)
+        default:
+            Issue.record("Unexpected test kind: \(kind)")
+        }
+
+        let plan = ExtractionPlan(
+            sourceURL: work.appendingPathComponent("Episode_01.mkv"),
+            outputDirectory: outDir,
+            selectedTracks: [Self.vobsub(3)],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: false,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            // A dangling symlink passes fileExists == false even under .autoRename; others test .overwrite.
+            preferences: ExtractionPreferences(existingFileBehavior: kind == "dangling" ? .autoRename : .overwrite)
+        )
+
+        let expected = MKVExtractRunnerError.unsafeOutputFile(path: idxURL.standardizedFileURL.path)
+        await #expect(throws: expected) {
+            _ = try await MKVExtractRunner().extract(
+                plan: plan,
+                mkvextractURL: work.appendingPathComponent("missing-mkvextract")
+            ) { _ in }
+        }
+    }
+
+    @Test("Allows overwriting regular VobSub .sub and .idx files without false unsafeOutputFile error")
+    func vobsubOverwriteRegularFilesAllowed() async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("reinviska-vobsub-reg-\(UUID().uuidString)", isDirectory: true)
+        let outDir = work.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        try Data("old sub".utf8).write(to: outDir.appendingPathComponent("Episode_01_track3.eng.sub"))
+        try Data("old idx".utf8).write(to: outDir.appendingPathComponent("Episode_01_track3.eng.idx"))
+
+        let plan = ExtractionPlan(
+            sourceURL: work.appendingPathComponent("Episode_01.mkv"),
+            outputDirectory: outDir,
+            selectedTracks: [Self.vobsub(3)],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: false,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: ExtractionPreferences(existingFileBehavior: .overwrite)
+        )
+
+        // Missing executable fails at process launch, proving the pre-launch link guard passed cleanly.
+        let error = await #expect(throws: (any Error).self) {
+            _ = try await MKVExtractRunner().extract(
+                plan: plan,
+                mkvextractURL: work.appendingPathComponent("missing-mkvextract")
+            ) { _ in }
+        }
+        #expect((error as? MKVExtractRunnerError) == nil)
+    }
+
+    struct EdgeCasePlanSpec: Sendable, CustomTestStringConvertible {
+        let label: String
+        let sourceName: String
+        let trackNames: [String]
+        let attachmentNames: [String]
+        let subfolder: Bool
+        var testDescription: String { label }
+    }
+
+    @Test(
+        "Property invariants: resolvePlan keeps all outputs contained, unique on APFS, and free of control/RLO scalars",
+        arguments: [
+            EdgeCasePlanSpec(
+                label: "NFC vs NFD canonically equivalent track names",
+                sourceName: "Café.mkv",
+                trackNames: ["Café", "Cafe\u{0301}", "CAFE\u{0301}"],
+                attachmentNames: ["Café.eng.srt", "Cafe\u{0301}.eng.srt"],
+                subfolder: false
+            ),
+            EdgeCasePlanSpec(
+                label: "APFS Unicode case folding (ß/SS and umlauts)",
+                sourceName: "Straße.mkv",
+                trackNames: ["Straße", "STRASSE", "Übung", "übung"],
+                attachmentNames: ["Straße_Straße.eng.srt", "STRASSE_STRASSE.eng.SRT"],
+                subfolder: true
+            ),
+            EdgeCasePlanSpec(
+                label: "RTL override U+202E and bidi format controls",
+                sourceName: "Movie\u{202E}gpj.mkv",
+                trackNames: ["Signs\u{202E}exe", "\u{2066}Track\u{2069}"],
+                attachmentNames: ["font\u{202E}txt.ttf", "\u{202E}.zshrc"],
+                subfolder: true
+            ),
+            EdgeCasePlanSpec(
+                label: "Combining marks and traversal segments",
+                sourceName: "..\u{034F}/escape.mkv",
+                trackNames: ["../\u{034F}a", "../\u{0301}b", ".\u{FE0F}hidden"],
+                attachmentNames: ["../../.ssh/authorized_keys", ".\u{034F}zshrc"],
+                subfolder: true
+            ),
+            EdgeCasePlanSpec(
+                label: "Control characters and separators",
+                sourceName: "Ep\u{0000}01\u{0007}\n:part\\1.mkv",
+                trackNames: ["A\0B", "C\r\nD", "E:F/G\\H"],
+                attachmentNames: ["font\0name.ttf", "..\r\n.."],
+                subfolder: false
+            )
+        ]
+    )
+    func resolvePlanPropertyInvariants(spec: EdgeCasePlanSpec) {
+        let tracks = spec.trackNames.enumerated().map { idx, name in
+            Self.subtitle(idx + 1, language: "eng", name: name)
+        }
+        let attachments = spec.attachmentNames.enumerated().map { idx, name in
+            MKVAttachment(id: idx + 1, fileName: name, isSelected: true)
+        }
+        let prefs = ExtractionPreferences(
+            extractAttachmentsToFontsFolder: false,
+            existingFileBehavior: .autoRename,
+            includeTrackNameInFilenames: true,
+            createSubfolderPerFile: spec.subfolder,
+            filenameStyle: .mediaServer
+        )
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(
+                source: "/Videos/\(spec.sourceName)",
+                tracks: tracks,
+                attachments: attachments,
+                preferences: prefs
+            ),
+            fileExists: { _ in false }
+        )
+
+        #expect(resolved.allOutputFiles.count == tracks.count + attachments.count)
+
+        let expectedParent = FilenameFormatter.perFileOutputDirectory(
+            outputDirectory: Self.outDir,
+            baseName: URL(fileURLWithPath: "/Videos/\(spec.sourceName)").deletingPathExtension().lastPathComponent,
+            preferences: prefs
+        ).path
+
+        var foldedKeys: Set<String> = []
+        for output in resolved.allOutputFiles {
+            #expect(output.deletingLastPathComponent().path == expectedParent)
+            let name = output.lastPathComponent
+            #expect(!name.isEmpty)
+            #expect(!FilenameFormatter.hasLeadingDot(name))
+            #expect(!name.unicodeScalars.contains("/"))
+            #expect(!name.unicodeScalars.contains("\\"))
+            #expect(!name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }))
+            #expect(!name.unicodeScalars.contains(UnicodeScalar(0x202E)!))
+            let key = output.path.folding(options: .caseInsensitive, locale: nil)
+            #expect(foldedKeys.insert(key).inserted, "Duplicate APFS case-folded/canonical path: \(output.path)")
+        }
+    }
 }

@@ -90,19 +90,40 @@ public struct MKVMergeInspector: Sendable {
             typeCounters[trackType] = nextIndex
 
             let props = rawTrack.properties
+            let codecID = props?.codecID ?? ""
+            let codecPrivateData = props?.codecPrivateData
+            let vfwFourCC = CodecExtensionMapper.extractVFWFourCC(
+                from: codecPrivateData,
+                forCodecID: codecID
+            )
             return MKVTrack(
                 id: rawTrack.id,
                 type: trackType,
                 typeIndex: nextIndex,
                 codec: rawTrack.codec ?? "",
-                codecID: props?.codecID ?? "",
+                codecID: codecID,
                 trackName: props?.trackName,
                 language: props?.language,
                 languageIETF: props?.languageIETF,
                 isDefault: props?.defaultTrack ?? false,
                 isForced: props?.forcedTrack ?? false,
+                isHearingImpaired: props?.flagHearingImpaired ?? false,
+                isCommentary: props?.flagCommentary ?? false,
+                isOriginal: props?.flagOriginal ?? false,
+                isVisualImpaired: props?.flagVisualImpaired ?? false,
+                isTextDescriptions: props?.flagTextDescriptions ?? false,
+                isEnabled: props?.enabledTrack ?? true,
                 number: props?.number,
                 uid: props?.uid,
+                tagNumberOfBytes: props?.tagNumberOfBytes?.value,
+                audioChannels: props?.audioChannels?.value,
+                audioSamplingFrequency: props?.audioSamplingFrequency?.value,
+                pixelDimensions: props?.pixelDimensions,
+                defaultDuration: props?.defaultDuration?.value,
+                tagBPS: props?.tagBPS?.value,
+                tagDuration: props?.tagDuration,
+                codecPrivateData: codecPrivateData,
+                vfwFourCC: vfwFourCC,
                 isSelected: false
             )
         }
@@ -347,8 +368,22 @@ public struct MKVMergeInspector: Sendable {
         let languageIETF: String?
         let defaultTrack: Bool?
         let forcedTrack: Bool?
+        let flagHearingImpaired: Bool?
+        let flagCommentary: Bool?
+        let flagOriginal: Bool?
+        let flagVisualImpaired: Bool?
+        let flagTextDescriptions: Bool?
+        let enabledTrack: Bool?
         let number: Int?
         let uid: UInt64?
+        let tagNumberOfBytes: FlexibleInt64?
+        let audioChannels: FlexibleInt?
+        let audioSamplingFrequency: FlexibleInt?
+        let pixelDimensions: String?
+        let defaultDuration: FlexibleInt64?
+        let tagBPS: FlexibleInt64?
+        let tagDuration: String?
+        let codecPrivateData: String?
 
         enum CodingKeys: String, CodingKey {
             case codecID = "codec_id"
@@ -357,8 +392,67 @@ public struct MKVMergeInspector: Sendable {
             case languageIETF = "language_ietf"
             case defaultTrack = "default_track"
             case forcedTrack = "forced_track"
+            case flagHearingImpaired = "flag_hearing_impaired"
+            case flagCommentary = "flag_commentary"
+            case flagOriginal = "flag_original"
+            case flagVisualImpaired = "flag_visual_impaired"
+            case flagTextDescriptions = "flag_text_descriptions"
+            case enabledTrack = "enabled_track"
             case number
             case uid
+            case tagNumberOfBytes = "tag_number_of_bytes"
+            case audioChannels = "audio_channels"
+            case audioSamplingFrequency = "audio_sampling_frequency"
+            case pixelDimensions = "pixel_dimensions"
+            case defaultDuration = "default_duration"
+            case tagBPS = "tag_bps"
+            case tagDuration = "tag_duration"
+            case codecPrivateData = "codec_private_data"
+        }
+    }
+
+    /// Defensively decodes numeric `mkvmerge -J` fields that may arrive as either JSON integers
+    /// or decimal strings (e.g. `tag_number_of_bytes`, `tag_bps`, `default_duration`).
+    private struct FlexibleInt64: Decodable {
+        let value: Int64?
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self.value = nil
+            } else if let intVal = try? container.decode(Int64.self) {
+                self.value = intVal
+            } else if let uintVal = try? container.decode(UInt64.self), uintVal <= UInt64(Int64.max) {
+                self.value = Int64(uintVal)
+            } else if let strVal = try? container.decode(String.self) {
+                self.value = Int64(strVal.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else if let doubleVal = try? container.decode(Double.self), doubleVal.isFinite,
+                      doubleVal >= Double(Int64.min), doubleVal < Double(Int64.max) {
+                self.value = Int64(doubleVal.rounded())
+            } else {
+                self.value = nil
+            }
+        }
+    }
+
+    /// Defensively decodes integer `mkvmerge -J` properties (integers, finite numbers, or strings).
+    private struct FlexibleInt: Decodable {
+        let value: Int?
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self.value = nil
+            } else if let intVal = try? container.decode(Int.self) {
+                self.value = intVal
+            } else if let doubleVal = try? container.decode(Double.self), doubleVal.isFinite,
+                      doubleVal >= Double(Int.min), doubleVal <= Double(Int.max) {
+                self.value = Int(doubleVal.rounded())
+            } else if let strVal = try? container.decode(String.self) {
+                self.value = Int(strVal.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else {
+                self.value = nil
+            }
         }
     }
 

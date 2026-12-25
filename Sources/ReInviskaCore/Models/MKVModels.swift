@@ -44,10 +44,31 @@ public struct MKVTrack: Identifiable, Equatable, Hashable, Sendable {
     public let trackName: String?
     public let language: String?
     public let languageIETF: String?
+
+    // All 7 Matroska track flags + enabled (RFC 9559)
     public let isDefault: Bool
     public let isForced: Bool
+    public let isHearingImpaired: Bool
+    public let isCommentary: Bool
+    public let isOriginal: Bool
+    public let isVisualImpaired: Bool
+    public let isTextDescriptions: Bool
+    public let isEnabled: Bool
+
     public let number: Int?
     public let uid: UInt64?
+
+    // Rich mkvmerge -J track metadata (optional; nil when absent)
+    public let tagNumberOfBytes: Int64?
+    public let audioChannels: Int?
+    public let audioSamplingFrequency: Int?
+    public let pixelDimensions: String?
+    public let defaultDuration: Int64?
+    public let tagBPS: Int64?
+    public let tagDuration: String?
+    public let codecPrivateData: String?
+    public let vfwFourCC: String?
+
     public var isSelected: Bool
 
     public init(
@@ -61,8 +82,23 @@ public struct MKVTrack: Identifiable, Equatable, Hashable, Sendable {
         languageIETF: String? = nil,
         isDefault: Bool = false,
         isForced: Bool = false,
+        isHearingImpaired: Bool = false,
+        isCommentary: Bool = false,
+        isOriginal: Bool = false,
+        isVisualImpaired: Bool = false,
+        isTextDescriptions: Bool = false,
+        isEnabled: Bool = true,
         number: Int? = nil,
         uid: UInt64? = nil,
+        tagNumberOfBytes: Int64? = nil,
+        audioChannels: Int? = nil,
+        audioSamplingFrequency: Int? = nil,
+        pixelDimensions: String? = nil,
+        defaultDuration: Int64? = nil,
+        tagBPS: Int64? = nil,
+        tagDuration: String? = nil,
+        codecPrivateData: String? = nil,
+        vfwFourCC: String? = nil,
         isSelected: Bool = false
     ) {
         self.id = id
@@ -75,8 +111,24 @@ public struct MKVTrack: Identifiable, Equatable, Hashable, Sendable {
         self.languageIETF = languageIETF
         self.isDefault = isDefault
         self.isForced = isForced
+        self.isHearingImpaired = isHearingImpaired
+        self.isCommentary = isCommentary
+        self.isOriginal = isOriginal
+        self.isVisualImpaired = isVisualImpaired
+        self.isTextDescriptions = isTextDescriptions
+        self.isEnabled = isEnabled
         self.number = number
         self.uid = uid
+        self.tagNumberOfBytes = tagNumberOfBytes
+        self.audioChannels = audioChannels
+        self.audioSamplingFrequency = audioSamplingFrequency
+        self.pixelDimensions = pixelDimensions
+        self.defaultDuration = defaultDuration
+        self.tagBPS = tagBPS
+        self.tagDuration = tagDuration
+        self.codecPrivateData = codecPrivateData
+        self.vfwFourCC = vfwFourCC
+            ?? CodecExtensionMapper.extractVFWFourCC(from: codecPrivateData, forCodecID: codecID)
         self.isSelected = isSelected
     }
 

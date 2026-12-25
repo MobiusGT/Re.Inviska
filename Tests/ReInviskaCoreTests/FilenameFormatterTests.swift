@@ -644,4 +644,136 @@ extension FilenameFormatterTests {
             #expect(contained.path == "/tmp/out/attachment_1")
         }
     }
+
+    @Suite("v1.2.0 property-based & edge-case filename invariants")
+    struct EdgeCaseInvariants {
+        @Test(
+            "sanitize strips control/bidi-override scalars, neutralizes separators, and is idempotent",
+            arguments: [
+                "plain_file.srt",
+                "  leading and trailing  ",
+                "Movie\u{202E}gpj.exe",
+                "\u{202A}a\u{202B}b\u{202C}c\u{202D}d\u{202E}e\u{2066}f\u{2069}",
+                "\u{200E}LRM\u{200F}RLM\u{FEFF}BOM",
+                "a\u{0000}b\u{0007}c\u{001F}d\u{007F}e\u{009F}f",
+                "../\u{034F}payload/..\\secret:name",
+                "..\u{0301}/escape/\u{FE0F}test",
+                "line1\nline2\r\nline3",
+                "Café",
+                "Cafe\u{0301}",
+                "[字幕] 進撃の巨人 (2026)",
+                "",
+                "   \t\n   "
+            ]
+        )
+        func sanitizeInvariants(raw: String) {
+            let clean = FilenameFormatter.sanitize(raw)
+            #expect(!clean.unicodeScalars.contains("/"))
+            #expect(!clean.unicodeScalars.contains("\\"))
+            #expect(!clean.unicodeScalars.contains(":"))
+            #expect(!clean.unicodeScalars.contains("\0"))
+            #expect(!clean.unicodeScalars.contains(UnicodeScalar(0x202E)!))
+            #expect(!clean.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }))
+            #expect(clean == clean.trimmingCharacters(in: .whitespacesAndNewlines))
+            // Idempotency
+            #expect(FilenameFormatter.sanitize(clean) == clean)
+        }
+
+        @Test("sanitize preserves canonical equivalence for NFC and NFD pairs")
+        func sanitizeCanonicalEquivalence() {
+            let pairs: [(nfc: String, nfd: String)] = [
+                ("Café", "Cafe\u{0301}"),
+                ("Über", "U\u{0308}ber"),
+                ("日本語/が", "日本語/か\u{3099}")
+            ]
+            for pair in pairs {
+                #expect(FilenameFormatter.sanitize(pair.nfc) == FilenameFormatter.sanitize(pair.nfd))
+            }
+        }
+
+        @Test(
+            "hasLeadingDot checks Unicode scalars rather than grapheme clusters",
+            arguments: [
+                (".", true),
+                ("..", true),
+                (".zshrc", true),
+                (".\u{034F}zshrc", true),
+                (".\u{0301}bashrc", true),
+                (".\u{FE0F}hidden", true),
+                (".\u{202E}txt", true),
+                ("..hidden", true),
+                ("", false),
+                (" .zshrc", false),
+                ("foo.bar", false),
+                ("_zshrc", false),
+                ("\u{034F}.zshrc", false),
+                ("Café.srt", false)
+            ]
+        )
+        func hasLeadingDotScalarCheck(input: String, expected: Bool) {
+            #expect(FilenameFormatter.hasLeadingDot(input) == expected)
+        }
+
+        @Test(
+            "containedOutputURL rejects traversal, dotfiles, control chars, and RTL overrides while accepting safe Unicode",
+            arguments: [
+                ("../escape.srt", false),
+                ("../../etc/passwd", false),
+                ("sub/file.srt", false),
+                ("sub\\file.srt", false),
+                ("/etc/passwd", false),
+                (".", false),
+                ("..", false),
+                (".zshrc", false),
+                (".\u{034F}zshrc", false),
+                (".\u{0301}bashrc", false),
+                ("evil\u{202E}gpj.exe", false),
+                ("\u{202E}hidden.srt", false),
+                ("null\u{0000}byte.srt", false),
+                ("bell\u{0007}file.srt", false),
+                ("line1\nline2.srt", false),
+                ("", false),
+                ("Episode_01.eng.srt", true),
+                ("Café.eng.srt", true),
+                ("Cafe\u{0301}.eng.srt", true),
+                ("[字幕] 進撃の巨人.jpn.ass", true)
+            ]
+        )
+        func containedOutputURLInvariants(candidate: String, expectAccepted: Bool) {
+            let outDir = URL(fileURLWithPath: "/tmp/out", isDirectory: true)
+            let result = FilenameFormatter.containedOutputURL(
+                in: outDir,
+                fileName: candidate,
+                fallbackFileName: "safe_fallback.bin"
+            )
+            #expect(result.deletingLastPathComponent().path == "/tmp/out")
+            #expect(!FilenameFormatter.hasLeadingDot(result.lastPathComponent))
+            #expect(!result.lastPathComponent.unicodeScalars.contains("/"))
+            #expect(!result.lastPathComponent.unicodeScalars.contains("\\"))
+            #expect(!result.lastPathComponent.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }))
+            if expectAccepted {
+                #expect(result.lastPathComponent == candidate)
+            } else {
+                #expect(result.lastPathComponent == "safe_fallback.bin")
+            }
+        }
+
+        @Test("trackFilename uses VFW FourCC extension for V_MS/VFW/FOURCC tracks")
+        func trackFilenameVFWFourCC() {
+            let wvc1Hex = "2800000080070000380400000100180057564331" + String(repeating: "00", count: 20)
+            let divxHex = "2800000080070000380400000100180044495658" + String(repeating: "00", count: 20)
+            let prefs = ExtractionPreferences()
+
+            let vc1Track = MKVTrack(
+                id: 0, type: .video, typeIndex: 1, codec: "VFW", codecID: "V_MS/VFW/FOURCC",
+                codecPrivateData: wvc1Hex
+            )
+            let aviTrack = MKVTrack(
+                id: 0, type: .video, typeIndex: 1, codec: "VFW", codecID: "V_MS/VFW/FOURCC",
+                codecPrivateData: divxHex
+            )
+            #expect(FilenameFormatter.trackFilename(baseName: "Film", track: vc1Track, preferences: prefs) == "Film_track0.vc1")
+            #expect(FilenameFormatter.trackFilename(baseName: "Film", track: aviTrack, preferences: prefs) == "Film_track0.avi")
+        }
+    }
 }

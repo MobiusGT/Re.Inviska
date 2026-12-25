@@ -28,10 +28,127 @@ public struct ToolDiscoveryConfiguration: Sendable {
 public struct ToolDiscoveryService: Sendable {
     public typealias VersionProbe = @Sendable (URL) async -> String?
 
+    /// Minimum recommended MKVToolNix version (`v60.0.0`), guaranteeing `timestamps_v2`,
+    /// `--gui-mode`, and modern `mkvmerge -J` Matroska track flag fields.
+    public static let minimumRecommendedVersion = MKVToolNixVersion(major: 60, minor: 0, patch: 0)
+
     private let versionProbe: VersionProbe
 
     public init(versionProbe: @escaping VersionProbe = ToolDiscoveryService.defaultVersionProbe) {
         self.versionProbe = versionProbe
+    }
+
+    /// Parses `(major, minor, patch)` from `mkvextract --version` / `mkvmerge --version` output
+    /// (e.g., `mkvextract v104.0 ('Chimera') 64-bit` or `mkvextract v17.0.0 ('Beethoven') 64-bit`),
+    /// as well as standalone version strings like `v60.0.0` or `60.0`.
+    public static func parseVersion(from output: String) -> MKVToolNixVersion? {
+        guard let firstLine = output
+            .split(whereSeparator: \.isNewline)
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }) else {
+            return nil
+        }
+
+        let tokens = firstLine.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else { return nil }
+
+        // Prefer the first `v`-prefixed version token (standard `mkvmerge`/`mkvextract` format).
+        for token in tokens {
+            if token.hasPrefix("v") || token.hasPrefix("V"),
+               let parsed = parseVersionToken(String(token.dropFirst())) {
+                return parsed
+            }
+        }
+
+        // Allow a standalone bare version string (e.g. `"60.0"` or `"60.0.0"`).
+        if tokens.count == 1 {
+            return parseVersionToken(tokens[0])
+        }
+
+        return nil
+    }
+
+    private static func parseVersionToken(_ raw: String) -> MKVToolNixVersion? {
+        guard !raw.isEmpty else { return nil }
+        // Strip an optional prerelease suffix such as `-rc1`, requiring at least one char after `-`.
+        let core: Substring
+        if let dashIndex = raw.firstIndex(of: "-") {
+            let suffix = raw[raw.index(after: dashIndex)...]
+            guard !suffix.isEmpty,
+                  suffix.unicodeScalars.allSatisfy({
+                      ($0 >= "0" && $0 <= "9") || ($0 >= "A" && $0 <= "Z")
+                          || ($0 >= "a" && $0 <= "z") || $0 == "." || $0 == "_" || $0 == "-"
+                  }) else {
+                return nil
+            }
+            core = raw[..<dashIndex]
+        } else {
+            core = raw[...]
+        }
+
+        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3 else { return nil }
+
+        var numbers: [Int] = []
+        numbers.reserveCapacity(parts.count)
+        for part in parts {
+            guard !part.isEmpty,
+                  part.unicodeScalars.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                  let value = Int(part) else {
+                return nil
+            }
+            numbers.append(value)
+        }
+
+        let patch = numbers.count == 3 ? numbers[2] : 0
+        return MKVToolNixVersion(major: numbers[0], minor: numbers[1], patch: patch)
+    }
+
+    /// Returns `true` when `version` meets or exceeds `minimumRecommendedVersion` (`v60.0.0`).
+    public static func isVersionSupported(_ version: MKVToolNixVersion) -> Bool {
+        version >= minimumRecommendedVersion
+    }
+
+    /// Returns a human-readable warning when tools are installed but older than `minimumRecommendedVersion`
+    /// or when their version cannot be parsed; returns `nil` when supported or when tools are not installed.
+    public static func versionWarning(
+        for version: MKVToolNixVersion?,
+        toolsPresent: Bool = true
+    ) -> String? {
+        guard toolsPresent else { return nil }
+        guard let version else {
+            return "Could not determine the installed MKVToolNix version (minimum recommended: v\(minimumRecommendedVersion))."
+        }
+        guard !isVersionSupported(version) else { return nil }
+        return "Installed MKVToolNix v\(version) is older than the recommended minimum v\(minimumRecommendedVersion) (required for timestamps_v2, --gui-mode, and full track flag support)."
+    }
+
+    /// Evaluates version compatibility from probed `mkvmerge` and `mkvextract` version lines
+    /// (selecting the older version if the two binaries report mismatched versions).
+    public static func evaluateVersion(
+        mkvmergeVersionLine: String?,
+        mkvextractVersionLine: String?,
+        installedVersion: String? = nil,
+        toolsPresent: Bool = true
+    ) -> (parsedVersion: MKVToolNixVersion?, isSupported: Bool, warning: String?) {
+        guard toolsPresent else {
+            return (nil, false, nil)
+        }
+        let mergeVersion = mkvmergeVersionLine.flatMap(parseVersion(from:))
+        let extractVersion = mkvextractVersionLine.flatMap(parseVersion(from:))
+
+        let effectiveVersion: MKVToolNixVersion?
+        if let mergeVersion, let extractVersion {
+            effectiveVersion = min(mergeVersion, extractVersion)
+        } else {
+            effectiveVersion = mergeVersion
+                ?? extractVersion
+                ?? installedVersion.flatMap(parseVersion(from:))
+        }
+
+        let supported = effectiveVersion.map(isVersionSupported) ?? false
+        let warning = versionWarning(for: effectiveVersion, toolsPresent: true)
+        return (effectiveVersion, supported, warning)
     }
 
     /// Discovers `mkvmerge` and `mkvextract` following exact Re:Inviska priority order:
@@ -55,6 +172,12 @@ public struct ToolDiscoveryService: Sendable {
                 let extractLine = await versionProbe(extractURL)
                 let version = mergeLine.flatMap { SemanticVersion.extractFirst(from: $0)?.rawString }
                     ?? extractLine.flatMap { SemanticVersion.extractFirst(from: $0)?.rawString }
+                let versionCheck = Self.evaluateVersion(
+                    mkvmergeVersionLine: mergeLine,
+                    mkvextractVersionLine: extractLine,
+                    installedVersion: version,
+                    toolsPresent: true
+                )
                 return ToolDiscoveryResult(
                     mkvmergeURL: mergeURL,
                     mkvextractURL: extractURL,
@@ -62,7 +185,10 @@ public struct ToolDiscoveryService: Sendable {
                     installedVersion: version,
                     mkvmergeVersionLine: mergeLine,
                     mkvextractVersionLine: extractLine,
-                    homebrewAvailable: homebrewAvailable
+                    homebrewAvailable: homebrewAvailable,
+                    parsedVersion: versionCheck.parsedVersion,
+                    isVersionSupported: versionCheck.isSupported,
+                    versionWarning: versionCheck.warning
                 )
             }
         }
@@ -93,6 +219,13 @@ public struct ToolDiscoveryService: Sendable {
         let extractLine: String? = if let url = foundExtract?.url { await versionProbe(url) } else { nil }
         let version = mergeLine.flatMap { SemanticVersion.extractFirst(from: $0)?.rawString }
             ?? extractLine.flatMap { SemanticVersion.extractFirst(from: $0)?.rawString }
+        let toolsPresent = foundMerge != nil || foundExtract != nil
+        let versionCheck = Self.evaluateVersion(
+            mkvmergeVersionLine: mergeLine,
+            mkvextractVersionLine: extractLine,
+            installedVersion: version,
+            toolsPresent: toolsPresent
+        )
 
         return ToolDiscoveryResult(
             mkvmergeURL: foundMerge?.url,
@@ -101,7 +234,10 @@ public struct ToolDiscoveryService: Sendable {
             installedVersion: version,
             mkvmergeVersionLine: mergeLine,
             mkvextractVersionLine: extractLine,
-            homebrewAvailable: homebrewAvailable
+            homebrewAvailable: homebrewAvailable,
+            parsedVersion: versionCheck.parsedVersion,
+            isVersionSupported: versionCheck.isSupported,
+            versionWarning: versionCheck.warning
         )
     }
 

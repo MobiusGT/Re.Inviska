@@ -43,7 +43,7 @@ public enum FilenameFormatter: Sendable {
 
     /// Scalar-level leading-dot check: `String.hasPrefix(".")` compares grapheme clusters, so a dot
     /// followed by a combining mark (`".\u{034F}zshrc"`) would slip past it as a hidden file.
-    static func hasLeadingDot(_ name: String) -> Bool {
+    public static func hasLeadingDot(_ name: String) -> Bool {
         name.unicodeScalars.first == dotScalar
     }
 
@@ -97,7 +97,7 @@ public enum FilenameFormatter: Sendable {
         disambiguator: String? = nil
     ) -> String {
         let safeBase = safeBaseName(baseName)
-        let ext = CodecExtensionMapper.fileExtension(for: track.codecID)
+        let ext = CodecExtensionMapper.fileExtension(for: track)
 
         var stem: String
         switch preferences.filenameStyle {
@@ -235,7 +235,7 @@ public enum FilenameFormatter: Sendable {
                   name != "..",
                   !hasLeadingDot(name),
                   !name.unicodeScalars.contains(slashScalar),
-                  !name.unicodeScalars.contains(UnicodeScalar(0x00)!) else {
+                  !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 return false
             }
             return standardized.deletingLastPathComponent() == expectedDir
@@ -247,7 +247,7 @@ public enum FilenameFormatter: Sendable {
            fileName != "..",
            !fileName.unicodeScalars.contains(slashScalar),
            !fileName.unicodeScalars.contains(backslashScalar),
-           !fileName.unicodeScalars.contains(UnicodeScalar(0x00)!) {
+           !fileName.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
             let primary = expectedDir.appendingPathComponent(fileName, isDirectory: false)
             if isValidSingleChild(primary, expectedName: fileName) {
                 return primary.standardizedFileURL

@@ -1,12 +1,71 @@
 import Foundation
 import os
 
+public struct PlannedSubtitleConversion: Equatable, Sendable {
+    public let argumentIndex: Int
+    public let trackID: Int
+    public let sourceExtension: String
+    public let targetFormat: SubtitleConversionFormat
+    public let destinationURL: URL
+
+    public init(
+        argumentIndex: Int,
+        trackID: Int,
+        sourceExtension: String,
+        targetFormat: SubtitleConversionFormat,
+        destinationURL: URL
+    ) {
+        self.argumentIndex = argumentIndex
+        self.trackID = trackID
+        self.sourceExtension = sourceExtension
+        self.targetFormat = targetFormat
+        self.destinationURL = destinationURL
+    }
+}
+
+public struct PlannedChapterConversion: Equatable, Sendable {
+    public let argumentIndex: Int
+    public let targetFormat: ChapterExportFormat
+    public let destinationURL: URL
+
+    public init(
+        argumentIndex: Int,
+        targetFormat: ChapterExportFormat,
+        destinationURL: URL
+    ) {
+        self.argumentIndex = argumentIndex
+        self.targetFormat = targetFormat
+        self.destinationURL = destinationURL
+    }
+}
+
+public struct PlannedDeduplicatedFont: Equatable, Sendable {
+    public let argumentIndex: Int
+    public let attachment: MKVAttachment
+    public let expectedDestinationURL: URL
+
+    public init(
+        argumentIndex: Int,
+        attachment: MKVAttachment,
+        expectedDestinationURL: URL
+    ) {
+        self.argumentIndex = argumentIndex
+        self.attachment = attachment
+        self.expectedDestinationURL = expectedDestinationURL
+    }
+}
+
 public struct ResolvedExtractionCommand: Equatable, Sendable {
     public let arguments: [String]
     public let outputFiles: [URL]
     public let companionOutputFiles: [URL]
     public let skippedFiles: [URL]
     public let requiresFontsSubfolder: Bool
+    public let subtitleConversions: [PlannedSubtitleConversion]
+    public let chapterConversion: PlannedChapterConversion?
+    public let deduplicatedFonts: [PlannedDeduplicatedFont]
+    public let assSubtitleOutputs: [URL]
+    public let extractedFontAttachments: [Int: URL]
 
     /// Every file path `mkvextract` will write or touch, including implicit companion files (e.g., VobSub `.idx`).
     public var allOutputFiles: [URL] {
@@ -15,6 +74,10 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
 
     public var hasWork: Bool {
         !outputFiles.isEmpty && arguments.count > 2
+    }
+
+    public var needsStaging: Bool {
+        !subtitleConversions.isEmpty || chapterConversion != nil || !deduplicatedFonts.isEmpty
     }
 
     /// Unique parent directories of `allOutputFiles`, parents before children, which `extract`
@@ -35,13 +98,23 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
         outputFiles: [URL],
         companionOutputFiles: [URL] = [],
         skippedFiles: [URL],
-        requiresFontsSubfolder: Bool
+        requiresFontsSubfolder: Bool,
+        subtitleConversions: [PlannedSubtitleConversion] = [],
+        chapterConversion: PlannedChapterConversion? = nil,
+        deduplicatedFonts: [PlannedDeduplicatedFont] = [],
+        assSubtitleOutputs: [URL] = [],
+        extractedFontAttachments: [Int: URL] = [:]
     ) {
         self.arguments = arguments
         self.outputFiles = outputFiles
         self.companionOutputFiles = companionOutputFiles
         self.skippedFiles = skippedFiles
         self.requiresFontsSubfolder = requiresFontsSubfolder
+        self.subtitleConversions = subtitleConversions
+        self.chapterConversion = chapterConversion
+        self.deduplicatedFonts = deduplicatedFonts
+        self.assSubtitleOutputs = assSubtitleOutputs
+        self.extractedFontAttachments = extractedFontAttachments
     }
 }
 
@@ -113,6 +186,7 @@ public struct MKVExtractRunner: Sendable {
             preferences: plan.preferences
         )
         let fontsDir = outDir.appendingPathComponent("Fonts", isDirectory: true).standardizedFileURL
+        let sharedFontsDir = rootOutDir.appendingPathComponent("Fonts", isDirectory: true).standardizedFileURL
 
         var args: [String] = [sourcePath, "--gui-mode"]
         var outputFiles: [URL] = []
@@ -120,6 +194,11 @@ public struct MKVExtractRunner: Sendable {
         var skippedFiles: [URL] = []
         var reservedPaths: Set<String> = []
         var needsFontsFolder = false
+        var subtitleConversions: [PlannedSubtitleConversion] = []
+        var chapterConversion: PlannedChapterConversion?
+        var deduplicatedFonts: [PlannedDeduplicatedFont] = []
+        var assSubtitleOutputs: [URL] = []
+        var extractedFontAttachments: [Int: URL] = [:]
 
         func isContained(_ url: URL, in expectedDirectory: URL) -> Bool {
             let standardized = url.standardizedFileURL
@@ -203,6 +282,7 @@ public struct MKVExtractRunner: Sendable {
 
         if !validTracks.isEmpty {
             var trackSpecs: [String] = []
+            var pendingSubtitleConversions: [(localIndex: Int, trackID: Int, sourceExt: String, targetFormat: SubtitleConversionFormat, destinationURL: URL)] = []
             let trackFilenames = disambiguatedTrackFilenames(
                 baseName: baseName,
                 tracks: validTracks,
@@ -210,10 +290,15 @@ public struct MKVExtractRunner: Sendable {
             )
             for (track, filename) in zip(validTracks, trackFilenames) {
                 let mapping = CodecExtensionMapper.mapping(for: track)
+                let convertedExt = SubtitleConverter.targetExtension(
+                    for: track,
+                    conversionFormat: plan.preferences.subtitleConversionFormat
+                )
+                let effectiveExt = convertedExt ?? mapping.fileExtension
                 let targetURL = FilenameFormatter.containedOutputURL(
                     in: outDir,
                     fileName: filename,
-                    fallbackFileName: "track_\(track.id).\(mapping.fileExtension)"
+                    fallbackFileName: "track_\(track.id).\(effectiveExt)"
                 )
                 if let resolved = resolveUnit(
                     targetURL,
@@ -227,12 +312,35 @@ public struct MKVExtractRunner: Sendable {
                     if mapping.requiresRawMode {
                         trackSpecs.append("--raw")
                     }
+                    let localSpecIndex = trackSpecs.count
                     trackSpecs.append("\(track.id):\(resolved.primary.path)")
+                    if convertedExt != nil {
+                        pendingSubtitleConversions.append((
+                            localIndex: localSpecIndex,
+                            trackID: track.id,
+                            sourceExt: mapping.fileExtension,
+                            targetFormat: plan.preferences.subtitleConversionFormat,
+                            destinationURL: resolved.primary
+                        ))
+                    } else if track.type == .subtitles,
+                              mapping.fileExtension == "ass" || mapping.fileExtension == "ssa" {
+                        assSubtitleOutputs.append(resolved.primary)
+                    }
                 }
             }
             if !trackSpecs.isEmpty {
+                let baseOffset = args.count + 1
                 args.append("tracks")
                 args.append(contentsOf: trackSpecs)
+                for pending in pendingSubtitleConversions {
+                    subtitleConversions.append(PlannedSubtitleConversion(
+                        argumentIndex: baseOffset + pending.localIndex,
+                        trackID: pending.trackID,
+                        sourceExtension: pending.sourceExt,
+                        targetFormat: pending.targetFormat,
+                        destinationURL: pending.destinationURL
+                    ))
+                }
             }
         }
 
@@ -277,22 +385,35 @@ public struct MKVExtractRunner: Sendable {
         }
 
         if plan.extractChapters {
+            let exportFormat = plan.preferences.chapterExportFormat
             let filename = FilenameFormatter.chaptersFilename(
                 baseName: baseName,
-                format: plan.preferences.chapterFormat
+                format: plan.preferences.chapterFormat,
+                exportFormat: exportFormat
             )
+            let fallbackExt = exportFormat != .xml
+                ? ChapterConverter.fileExtension(for: exportFormat)
+                : plan.preferences.chapterFormat.fileExtension
             let targetURL = FilenameFormatter.containedOutputURL(
                 in: outDir,
                 fileName: filename,
-                fallbackFileName: "chapters.\(plan.preferences.chapterFormat.fileExtension)"
+                fallbackFileName: "chapters.\(fallbackExt)"
             )
             if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                 outputFiles.append(resolved)
                 args.append("chapters")
-                if plan.preferences.chapterFormat == .ogmSimple {
+                if exportFormat == .xml && plan.preferences.chapterFormat == .ogmSimple {
                     args.append("--simple")
                 }
+                let pathIndex = args.count
                 args.append(resolved.path)
+                if exportFormat != .xml {
+                    chapterConversion = PlannedChapterConversion(
+                        argumentIndex: pathIndex,
+                        targetFormat: exportFormat,
+                        destinationURL: resolved
+                    )
+                }
             }
         }
 
@@ -328,23 +449,60 @@ public struct MKVExtractRunner: Sendable {
         if !validAttachments.isEmpty {
             let attachmentExpectedDir = plan.preferences.extractAttachmentsToFontsFolder ? fontsDir : outDir
             var attachmentSpecs: [String] = []
+            var pendingDeduplicatedFonts: [(localIndex: Int, attachment: MKVAttachment, expectedDestinationURL: URL)] = []
+
+            // Reserve shared Fonts/ destinations for deduplicated fonts first so non-font attachments never collide.
+            let fontAttachmentIDsToDeduplicate: Set<Int> = plan.preferences.deduplicateBatchFonts
+                ? Set(validAttachments.filter(FontDeduplicator.isFontAttachment).map(\.id))
+                : []
+
             for attachment in validAttachments {
-                let targetURL = FilenameFormatter.attachmentOutputURL(
-                    outputDirectory: outDir,
-                    attachment: attachment,
-                    extractToFontsFolder: plan.preferences.extractAttachmentsToFontsFolder
-                )
-                if let resolved = resolveTarget(targetURL, expectedDirectory: attachmentExpectedDir) {
-                    outputFiles.append(resolved)
-                    attachmentSpecs.append("\(attachment.id):\(resolved.path)")
-                    if plan.preferences.extractAttachmentsToFontsFolder {
-                        needsFontsFolder = true
+                if fontAttachmentIDsToDeduplicate.contains(attachment.id) {
+                    let expectedTarget = FilenameFormatter.containedOutputURL(
+                        in: sharedFontsDir,
+                        fileName: FilenameFormatter.attachmentFilename(for: attachment),
+                        fallbackFileName: "attachment_\(attachment.id)"
+                    )
+                    guard isContained(expectedTarget, in: sharedFontsDir) else { continue }
+                    reservedPaths.insert(collisionKey(expectedTarget.path))
+                    outputFiles.append(expectedTarget)
+                    let localSpecIndex = attachmentSpecs.count
+                    attachmentSpecs.append("\(attachment.id):\(expectedTarget.path)")
+                    pendingDeduplicatedFonts.append((
+                        localIndex: localSpecIndex,
+                        attachment: attachment,
+                        expectedDestinationURL: expectedTarget
+                    ))
+                    needsFontsFolder = true
+                } else {
+                    let targetURL = FilenameFormatter.attachmentOutputURL(
+                        outputDirectory: outDir,
+                        attachment: attachment,
+                        extractToFontsFolder: plan.preferences.extractAttachmentsToFontsFolder
+                    )
+                    if let resolved = resolveTarget(targetURL, expectedDirectory: attachmentExpectedDir) {
+                        outputFiles.append(resolved)
+                        attachmentSpecs.append("\(attachment.id):\(resolved.path)")
+                        if plan.preferences.extractAttachmentsToFontsFolder {
+                            needsFontsFolder = true
+                        }
+                        if FontDeduplicator.isFontAttachment(attachment) {
+                            extractedFontAttachments[attachment.id] = resolved
+                        }
                     }
                 }
             }
             if !attachmentSpecs.isEmpty {
+                let baseOffset = args.count + 1
                 args.append("attachments")
                 args.append(contentsOf: attachmentSpecs)
+                for pending in pendingDeduplicatedFonts {
+                    deduplicatedFonts.append(PlannedDeduplicatedFont(
+                        argumentIndex: baseOffset + pending.localIndex,
+                        attachment: pending.attachment,
+                        expectedDestinationURL: pending.expectedDestinationURL
+                    ))
+                }
             }
         }
 
@@ -357,7 +515,12 @@ public struct MKVExtractRunner: Sendable {
             outputFiles: outputFiles,
             companionOutputFiles: companionOutputFiles,
             skippedFiles: skippedFiles,
-            requiresFontsSubfolder: needsFontsFolder
+            requiresFontsSubfolder: needsFontsFolder,
+            subtitleConversions: subtitleConversions,
+            chapterConversion: chapterConversion,
+            deduplicatedFonts: deduplicatedFonts,
+            assSubtitleOutputs: assSubtitleOutputs,
+            extractedFontAttachments: extractedFontAttachments
         )
     }
 
@@ -529,14 +692,37 @@ public struct MKVExtractRunner: Sendable {
     }
 
     /// Executes a single-file multi-mode extraction plan, respecting `existingFileBehavior`.
-    /// Callers can supply a pre-resolved `ResolvedExtractionCommand` to avoid redundant filesystem `stat()` calls and TOCTOU.
+    /// Callers can supply a pre-resolved `ResolvedExtractionCommand` to avoid redundant filesystem `stat()` calls and TOCTOU,
+    /// plus an optional shared `FontDeduplicator` across files in a batch.
     public func extract(
         plan: ExtractionPlan,
         resolved preResolved: ResolvedExtractionCommand? = nil,
         mkvextractURL: URL,
+        fontDeduplicator: FontDeduplicator? = nil,
         onMessage: @Sendable @escaping (MKVExtractGUIMessage) -> Void
     ) async throws -> ExtractionFileOutcome {
-        guard !plan.isEmpty else { return .succeeded }
+        try await extractDetailed(
+            plan: plan,
+            resolved: preResolved,
+            mkvextractURL: mkvextractURL,
+            fontDeduplicator: fontDeduplicator,
+            onMessage: onMessage
+        ).outcome
+    }
+
+    /// Executes a single-file extraction plan and runs Wave 2B post-processing (chapter export conversion,
+    /// text subtitle conversion, SHA-256 batch font deduplication, and ASS missing-font analysis),
+    /// returning both `ExtractionFileOutcome` and structured post-processing metadata.
+    public func extractDetailed(
+        plan: ExtractionPlan,
+        resolved preResolved: ResolvedExtractionCommand? = nil,
+        mkvextractURL: URL,
+        fontDeduplicator: FontDeduplicator? = nil,
+        onMessage: @Sendable @escaping (MKVExtractGUIMessage) -> Void
+    ) async throws -> ExtractionFileResult {
+        guard !plan.isEmpty else {
+            return ExtractionFileResult(outcome: .succeeded)
+        }
 
         let resolved = preResolved ?? Self.resolvePlan(plan)
 
@@ -546,7 +732,7 @@ public struct MKVExtractRunner: Sendable {
 
         guard resolved.hasWork else {
             onMessage(.progress(100))
-            return .succeeded
+            return ExtractionFileResult(outcome: .succeeded)
         }
 
         let normalizedOutDir = URL(fileURLWithPath: plan.outputDirectory.path, isDirectory: true).standardizedFileURL
@@ -583,14 +769,56 @@ public struct MKVExtractRunner: Sendable {
         }
 
         for file in destinationsToCheck {
-            do {
-                let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-                guard attributes[.type] as? FileAttributeType == .typeRegular,
-                      attributes[.referenceCount] as? Int == 1 else {
-                    throw MKVExtractRunnerError.unsafeOutputFile(path: file.path)
+            try Self.verifySafeOutputFile(at: file)
+        }
+
+        // Stage files requiring post-processing (chapter/subtitle conversion or SHA-256 font deduplication)
+        // in a private temporary directory so unconverted raw files never land in the output directory.
+        var executionArguments = resolved.arguments
+        var stagingDirectory: URL?
+        var stagedSubtitles: [(conversion: PlannedSubtitleConversion, stagedURL: URL)] = []
+        var stagedChapter: (conversion: PlannedChapterConversion, stagedURL: URL)?
+        var stagedFonts: [(planned: PlannedDeduplicatedFont, stagedURL: URL)] = []
+
+        if resolved.needsStaging {
+            let stageDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("reinviska-stage-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: stageDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            stagingDirectory = stageDir
+
+            for sub in resolved.subtitleConversions {
+                let stagedURL = stageDir.appendingPathComponent("track_\(sub.trackID).\(sub.sourceExtension)")
+                if sub.argumentIndex < executionArguments.count {
+                    executionArguments[sub.argumentIndex] = "\(sub.trackID):\(stagedURL.path)"
                 }
-            } catch CocoaError.fileReadNoSuchFile {
-                continue
+                stagedSubtitles.append((sub, stagedURL))
+            }
+
+            if let chap = resolved.chapterConversion {
+                let stagedURL = stageDir.appendingPathComponent("chapters.xml")
+                if chap.argumentIndex < executionArguments.count {
+                    executionArguments[chap.argumentIndex] = stagedURL.path
+                }
+                stagedChapter = (chap, stagedURL)
+            }
+
+            for font in resolved.deduplicatedFonts {
+                let safeName = FilenameFormatter.attachmentFilename(for: font.attachment)
+                let stagedURL = stageDir.appendingPathComponent("att_\(font.attachment.id)_\(safeName)")
+                if font.argumentIndex < executionArguments.count {
+                    executionArguments[font.argumentIndex] = "\(font.attachment.id):\(stagedURL.path)"
+                }
+                stagedFonts.append((font, stagedURL))
+            }
+        }
+
+        defer {
+            if let stagingDirectory {
+                try? FileManager.default.removeItem(at: stagingDirectory)
             }
         }
 
@@ -598,7 +826,7 @@ public struct MKVExtractRunner: Sendable {
 
         let result = try await ProcessRunner.runStreaming(
             executableURL: mkvextractURL,
-            arguments: resolved.arguments
+            arguments: executionArguments
         ) { rawLine in
             let message = Self.parseGUILine(rawLine)
             switch message {
@@ -613,35 +841,180 @@ public struct MKVExtractRunner: Sendable {
         }
 
         let collected = diagnostics.withLock { $0 }
-        return Self.evaluateOutcome(
-            exitCode: result.exitCode,
-            wasCancelled: result.wasCancelled,
-            warnings: collected.finalizedWarnings(),
-            errors: collected.finalizedErrors()
+        var warnings = collected.finalizedWarnings()
+        var errors = collected.finalizedErrors()
+
+        if result.wasCancelled {
+            return ExtractionFileResult(outcome: .cancelled)
+        }
+        guard result.exitCode == 0 || result.exitCode == 1 else {
+            return ExtractionFileResult(
+                outcome: Self.evaluateOutcome(
+                    exitCode: result.exitCode,
+                    wasCancelled: false,
+                    warnings: warnings,
+                    errors: errors
+                )
+            )
+        }
+
+        let fm = FileManager.default
+        var deduplicatedFontsCount = 0
+        var convertedOutputsCount = 0
+        var effectiveFontURLs: [URL] = []
+        var inspectedFontAttachmentIDs: Set<Int> = []
+
+        // 1. Convert staged Matroska XML chapters into the requested ChapterExportFormat.
+        if let (chap, stagedURL) = stagedChapter, fm.fileExists(atPath: stagedURL.path) {
+            do {
+                let xmlData = try Data(contentsOf: stagedURL)
+                let converted = try ChapterConverter.convert(
+                    xmlData: xmlData,
+                    to: chap.targetFormat,
+                    sourceFileName: plan.sourceURL.lastPathComponent
+                )
+                try Self.writeConvertedTextSafely(converted, to: chap.destinationURL)
+                convertedOutputsCount += 1
+                onMessage(.info("Converted chapters (\(chap.targetFormat.displayName)): \(chap.destinationURL.lastPathComponent)"))
+            } catch let securityError as MKVExtractRunnerError {
+                throw securityError
+            } catch {
+                let msg = "Chapter conversion failed: \(error.localizedDescription)"
+                errors.append(msg)
+                onMessage(.error(msg))
+            }
+        }
+
+        // 2. Convert staged text subtitles into the requested SubtitleConversionFormat.
+        for (sub, stagedURL) in stagedSubtitles where fm.fileExists(atPath: stagedURL.path) {
+            do {
+                guard let sourceFormat = SubtitleSourceFormat(fileExtension: sub.sourceExtension) else {
+                    throw SubtitleConverterError.unsupportedSourceFormat(sub.sourceExtension)
+                }
+                let rawData = try Data(contentsOf: stagedURL)
+                let converted = SubtitleConverter.convert(
+                    data: rawData,
+                    from: sourceFormat,
+                    to: sub.targetFormat
+                )
+                try Self.writeConvertedTextSafely(converted, to: sub.destinationURL)
+                convertedOutputsCount += 1
+                let targetExt = sub.targetFormat.fileExtension ?? sub.sourceExtension
+                onMessage(.info("Converted track \(sub.trackID) (.\(sub.sourceExtension) → .\(targetExt)): \(sub.destinationURL.lastPathComponent)"))
+            } catch let securityError as MKVExtractRunnerError {
+                throw securityError
+            } catch {
+                let msg = "Subtitle conversion failed for track \(sub.trackID): \(error.localizedDescription)"
+                errors.append(msg)
+                onMessage(.error(msg))
+            }
+        }
+
+        // 3. Commit staged font attachments via SHA-256 FontDeduplicator into shared <outputDir>/Fonts/.
+        if !stagedFonts.isEmpty {
+            let activeDeduplicator = fontDeduplicator ?? FontDeduplicator()
+            for (planned, stagedURL) in stagedFonts where fm.fileExists(atPath: stagedURL.path) {
+                let disposition = try await activeDeduplicator.commitStagedFont(
+                    stagedURL: stagedURL,
+                    attachment: planned.attachment,
+                    batchOutputBase: normalizedOutDir,
+                    collisionBehavior: plan.preferences.existingFileBehavior
+                )
+                switch disposition {
+                case .kept(_, let destinationURL):
+                    effectiveFontURLs.append(destinationURL)
+                    inspectedFontAttachmentIDs.insert(planned.attachment.id)
+                case .deduplicated(_, let existingURL):
+                    deduplicatedFontsCount += 1
+                    effectiveFontURLs.append(existingURL)
+                    inspectedFontAttachmentIDs.insert(planned.attachment.id)
+                    onMessage(.info("Deduplicated font \(planned.attachment.fileName) (matches \(existingURL.lastPathComponent))"))
+                case .skipped(_, let existingURL):
+                    onMessage(.info("Skipped colliding font \(planned.attachment.fileName) (existing \(existingURL.lastPathComponent) has different bytes)"))
+                }
+            }
+        }
+
+        // Collect directly extracted (non-deduplicated) font files for ASS missing-font inspection.
+        for (attachmentID, url) in resolved.extractedFontAttachments where fm.fileExists(atPath: url.path) {
+            effectiveFontURLs.append(url)
+            inspectedFontAttachmentIDs.insert(attachmentID)
+        }
+
+        // 4. Analyze extracted ASS / SSA subtitles for missing fonts when enabled.
+        var missingFonts: [String] = []
+        if plan.preferences.checkMissingASSFonts && !resolved.assSubtitleOutputs.isEmpty {
+            let existingASSURLs = resolved.assSubtitleOutputs.filter { fm.fileExists(atPath: $0.path) }
+            if !existingASSURLs.isEmpty {
+                let metadataAttachments = plan.allAttachments.isEmpty ? plan.selectedAttachments : plan.allAttachments
+                let fallbackFontFilenames = metadataAttachments
+                    .filter { FontDeduplicator.isFontAttachment($0) && !inspectedFontAttachmentIDs.contains($0.id) }
+                    .map(\.fileName)
+                let availableFonts = ASSFontAnalyzer.attachedFontNames(
+                    fromAttachmentURLs: effectiveFontURLs,
+                    fallbackFilenames: fallbackFontFilenames
+                )
+                do {
+                    missingFonts = try ASSFontAnalyzer.missingFontNames(
+                        forAssURLs: existingASSURLs,
+                        availableFontNames: availableFonts
+                    )
+                    if !missingFonts.isEmpty {
+                        let warningText = "Missing ASS font(s) not found in attachments: \(missingFonts.joined(separator: ", "))"
+                        warnings.append(warningText)
+                        onMessage(.warning(warningText))
+                    }
+                } catch {
+                    let warningText = "Could not analyze ASS font usage: \(error.localizedDescription)"
+                    warnings.append(warningText)
+                    onMessage(.warning(warningText))
+                }
+            }
+        }
+
+        let outcome: ExtractionFileOutcome
+        if !errors.isEmpty {
+            outcome = .failed(exitCode: result.exitCode == 0 ? 2 : result.exitCode, errors: errors)
+        } else {
+            outcome = Self.evaluateOutcome(
+                exitCode: result.exitCode,
+                wasCancelled: false,
+                warnings: warnings,
+                errors: errors
+            )
+        }
+
+        return ExtractionFileResult(
+            outcome: outcome,
+            missingFonts: missingFonts,
+            deduplicatedFontsCount: deduplicatedFontsCount,
+            convertedOutputsCount: convertedOutputsCount
         )
+    }
+
+    private static func verifySafeOutputFile(at url: URL) throws {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  attributes[.referenceCount] as? Int == 1 else {
+                throw MKVExtractRunnerError.unsafeOutputFile(path: url.path)
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        }
+    }
+
+    private static func writeConvertedTextSafely(_ text: String, to destinationURL: URL) throws {
+        let standardized = destinationURL.standardizedFileURL
+        try verifySafeOutputFile(at: standardized)
+        try Data(text.utf8).write(to: standardized, options: [.atomic])
     }
 
     /// Creates `directory` (per-file subfolder, `Fonts/`) one level at a time below `root`, re-checking
     /// each level after creation so a pre-existing symlink (e.g. one planted by an archive next to the
     /// MKV) cannot redirect output outside `root`.
     private static func createContainedDirectory(_ directory: URL, within root: URL) throws {
-        let rootComponents = root.standardizedFileURL.pathComponents
-        let directoryComponents = directory.standardizedFileURL.pathComponents
-        guard directoryComponents.starts(with: rootComponents) else {
-            throw MKVExtractRunnerError.outputDirectoryEscapesContainment(path: directory.path)
-        }
-
-        let resolvedRoot = root.resolvingSymlinksInPath().path
-        let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
-        var current = root.standardizedFileURL
-        for component in directoryComponents.dropFirst(rootComponents.count) {
-            current = current.appendingPathComponent(component, isDirectory: true)
-            try FileManager.default.createDirectory(at: current, withIntermediateDirectories: true)
-            let resolvedCurrent = current.resolvingSymlinksInPath().path
-            guard resolvedCurrent.hasPrefix(rootPrefix) else {
-                throw MKVExtractRunnerError.outputDirectoryEscapesContainment(path: current.path)
-            }
-        }
+        try FontDeduplicator.createContainedDirectory(directory, within: root)
     }
 
     private struct Diagnostics: Sendable {

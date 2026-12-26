@@ -89,7 +89,7 @@ public enum ChapterExportFormat: String, CaseIterable, Codable, Sendable, Identi
     public var displayName: String {
         switch self {
         case .xml: "Matroska XML (.xml)"
-        case .ffmetadata: "FFMETADATA (.txt)"
+        case .ffmetadata: "FFMETADATA (.ffmetadata)"
         case .youtubeTimestamps: "YouTube Timestamps (.txt)"
         case .podcastJSON: "Podcast Chapters (.json)"
         case .cue: "CUE Sheet (.cue)"
@@ -99,7 +99,7 @@ public enum ChapterExportFormat: String, CaseIterable, Codable, Sendable, Identi
     public var fileExtension: String {
         switch self {
         case .xml: "xml"
-        case .ffmetadata: "txt"
+        case .ffmetadata: "ffmetadata"
         case .youtubeTimestamps: "txt"
         case .podcastJSON: "json"
         case .cue: "cue"

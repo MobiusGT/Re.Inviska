@@ -181,6 +181,23 @@ public enum FilenameFormatter: Sendable {
         }
     }
 
+    /// Returns the effective output file extension for `track`, taking `preferences.subtitleConversionFormat`
+    /// into account for convertible text subtitle tracks while leaving all other tracks unchanged.
+    public static func effectiveTrackExtension(
+        for track: MKVTrack,
+        preferences: ExtractionPreferences
+    ) -> String {
+        let rawExt = CodecExtensionMapper.fileExtension(for: track)
+        if track.type == .subtitles,
+           let converted = SubtitleConverter.targetExtension(
+               forSourceExtension: rawExt,
+               conversionFormat: preferences.subtitleConversionFormat
+           ) {
+            return converted
+        }
+        return rawExt
+    }
+
     private static func inviskaClassicTrackFilename(
         baseName: String,
         track: MKVTrack,
@@ -188,7 +205,7 @@ public enum FilenameFormatter: Sendable {
         disambiguator: String?
     ) -> String {
         let safeBase = safeBaseName(baseName)
-        let ext = CodecExtensionMapper.fileExtension(for: track)
+        let ext = effectiveTrackExtension(for: track, preferences: preferences)
 
         var stem = "\(safeBase)_track\(track.id)"
         if preferences.includeTrackNameInFilenames,
@@ -223,7 +240,7 @@ public enum FilenameFormatter: Sendable {
         disambiguator: String?
     ) -> String {
         let safeBase = safeBaseName(baseName)
-        let ext = CodecExtensionMapper.fileExtension(for: track)
+        let ext = effectiveTrackExtension(for: track, preferences: preferences)
 
         var stem = safeBase
         if preferences.includeTrackNameInFilenames,
@@ -340,7 +357,7 @@ public enum FilenameFormatter: Sendable {
         disambiguator: String? = nil
     ) -> String {
         let safeBase = safeBaseName(baseName)
-        let rawExt = sanitize(CodecExtensionMapper.fileExtension(for: track))
+        let rawExt = sanitize(effectiveTrackExtension(for: track, preferences: preferences))
         let ext = rawExt.isEmpty ? "bin" : rawExt
         let safeDisambiguator = disambiguator.map(sanitize).flatMap { $0.isEmpty ? nil : $0 }
 
@@ -730,6 +747,27 @@ public enum FilenameFormatter: Sendable {
 
     public static func chaptersFilename(baseName: String, format: ChapterFormat) -> String {
         "\(safeBaseName(baseName))_chapters.\(format.fileExtension)"
+    }
+
+    /// Format-aware chapter filename honoring `exportFormat` when set to a non-XML conversion target
+    /// while keeping legacy `ChapterFormat` (`.xml` / `.ogmSimple`) behavior intact when `exportFormat == .xml`.
+    public static func chaptersFilename(
+        baseName: String,
+        format: ChapterFormat,
+        exportFormat: ChapterExportFormat
+    ) -> String {
+        if exportFormat != .xml {
+            return chaptersFilename(baseName: baseName, exportFormat: exportFormat)
+        }
+        return chaptersFilename(baseName: baseName, format: format)
+    }
+
+    /// Chapter filename for a `ChapterExportFormat` (`.xml`, `.ffmetadata`, `.txt`, `.json`, `.cue`).
+    public static func chaptersFilename(
+        baseName: String,
+        exportFormat: ChapterExportFormat
+    ) -> String {
+        "\(safeBaseName(baseName))_chapters.\(ChapterConverter.fileExtension(for: exportFormat))"
     }
 
     public static func tagsFilename(baseName: String) -> String {

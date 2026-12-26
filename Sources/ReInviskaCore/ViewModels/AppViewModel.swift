@@ -103,6 +103,11 @@ public final class AppViewModel {
     public var totalFilesInBatch: Int = 0
     public var lastOutputDirectories: [URL] = []
     public var logs: [LogEntry] = []
+    /// Aggregated Wave 2B post-processing telemetry (missing ASS fonts, deduplicated fonts, conversions)
+    /// from the most recent batch extraction.
+    public private(set) var lastBatchPostProcessingSummary: ExtractionPostProcessingSummary = ExtractionPostProcessingSummary()
+    /// Per-file missing ASS font lists from the most recent batch extraction (keyed by source filename).
+    public private(set) var missingFontsByFileName: [String: [String]] = [:]
 
     // UI presentation state
     public var selectedSettingsTab: SettingsTab = .commandLineTools
@@ -1203,6 +1208,7 @@ public final class AppViewModel {
             extractTags: file.hasTags && file.extractTags,
             extractCuesheet: preferences.detectTagsAndCuesheets && file.hasCuesheet && file.extractCuesheet,
             selectedAttachments: file.selectedAttachments,
+            allAttachments: file.attachments,
             preferences: preferences
         )
     }
@@ -1222,6 +1228,12 @@ public final class AppViewModel {
         currentFileName = plans.first?.sourceURL.lastPathComponent ?? ""
         lastOutputDirectories = Array(Set(plans.map(\.outputDirectory)))
         lastExecutedCommand = nil
+        lastBatchPostProcessingSummary = ExtractionPostProcessingSummary()
+        missingFontsByFileName = [:]
+
+        let batchFontDeduplicator: FontDeduplicator? = preferences.deduplicateBatchFonts
+            ? FontDeduplicator()
+            : nil
 
         appendLog(.info, "Starting batch extraction for \(plans.count) file(s)…")
 
@@ -1230,6 +1242,10 @@ public final class AppViewModel {
             var warningFileCount = 0
             var failedFileCount = 0
             var wasCancelled = false
+            var totalDeduplicatedFonts = 0
+            var totalConvertedOutputs = 0
+            var missingFontsByKey: [String: String] = [:]
+            var perFileMissingFonts: [String: [String]] = [:]
 
             for (index, plan) in plans.enumerated() {
                 if Task.isCancelled {
@@ -1270,17 +1286,30 @@ public final class AppViewModel {
                 )
 
                 do {
-                    let outcome = try await model.extractor.extract(
+                    let fileResult = try await model.extractor.extractDetailed(
                         plan: plan,
                         resolved: resolved,
-                        mkvextractURL: mkvextractURL
+                        mkvextractURL: mkvextractURL,
+                        fontDeduplicator: batchFontDeduplicator
                     ) { [weak model] message in
                         coalescer.enqueue(message, target: model)
                     }
 
                     coalescer.flushNow(to: model)
 
-                    switch outcome {
+                    totalDeduplicatedFonts += fileResult.deduplicatedFontsCount
+                    totalConvertedOutputs += fileResult.convertedOutputsCount
+                    if !fileResult.missingFonts.isEmpty {
+                        perFileMissingFonts[sourceName] = fileResult.missingFonts
+                        for font in fileResult.missingFonts {
+                            let key = ASSFontAnalyzer.normalizeFontKey(font)
+                            if !key.isEmpty, missingFontsByKey[key] == nil {
+                                missingFontsByKey[key] = font
+                            }
+                        }
+                    }
+
+                    switch fileResult.outcome {
                     case .succeeded:
                         model.currentFileProgress = 1.0
                         model.appendLog(.info, "Finished \(sourceName) successfully.")
@@ -1311,6 +1340,23 @@ public final class AppViewModel {
                 }
 
                 if wasCancelled { break }
+            }
+
+            let sortedMissingFonts = missingFontsByKey.values.sorted { lhs, rhs in
+                let order = lhs.localizedCaseInsensitiveCompare(rhs)
+                return order == .orderedSame ? lhs < rhs : order == .orderedAscending
+            }
+            model.missingFontsByFileName = perFileMissingFonts
+            model.lastBatchPostProcessingSummary = ExtractionPostProcessingSummary(
+                missingFonts: sortedMissingFonts,
+                deduplicatedFontsCount: totalDeduplicatedFonts,
+                convertedOutputsCount: totalConvertedOutputs
+            )
+            if totalDeduplicatedFonts > 0 {
+                model.appendLog(
+                    .info,
+                    "Batch font deduplication skipped \(totalDeduplicatedFonts) duplicate font file(s)."
+                )
             }
 
             if wasCancelled {

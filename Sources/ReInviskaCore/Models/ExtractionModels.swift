@@ -10,6 +10,9 @@ public struct ExtractionPlan: Equatable, Sendable {
     public let extractTags: Bool
     public let extractCuesheet: Bool
     public let selectedAttachments: [MKVAttachment]
+    /// Full list of attachments reported by `mkvmerge -J` for this source file (used for ASS
+    /// missing-font verification when attachments are not all selected). Defaults to `[]`.
+    public let allAttachments: [MKVAttachment]
     public let preferences: ExtractionPreferences
 
     public init(
@@ -22,6 +25,7 @@ public struct ExtractionPlan: Equatable, Sendable {
         extractTags: Bool,
         extractCuesheet: Bool,
         selectedAttachments: [MKVAttachment],
+        allAttachments: [MKVAttachment] = [],
         preferences: ExtractionPreferences
     ) {
         self.sourceURL = sourceURL
@@ -33,6 +37,7 @@ public struct ExtractionPlan: Equatable, Sendable {
         self.extractTags = extractTags
         self.extractCuesheet = extractCuesheet
         self.selectedAttachments = selectedAttachments
+        self.allAttachments = allAttachments
         self.preferences = preferences
     }
 
@@ -61,6 +66,60 @@ public enum ExtractionFileOutcome: Equatable, Sendable {
     case succeededWithWarnings([String])
     case failed(exitCode: Int32, errors: [String])
     case cancelled
+}
+
+/// Structured Wave 2B post-processing telemetry for one extracted file or an entire batch.
+public struct ExtractionPostProcessingSummary: Equatable, Sendable {
+    public var missingFonts: [String]
+    public var deduplicatedFontsCount: Int
+    public var convertedOutputsCount: Int
+
+    public init(
+        missingFonts: [String] = [],
+        deduplicatedFontsCount: Int = 0,
+        convertedOutputsCount: Int = 0
+    ) {
+        self.missingFonts = missingFonts
+        self.deduplicatedFontsCount = deduplicatedFontsCount
+        self.convertedOutputsCount = convertedOutputsCount
+    }
+
+    public var hasMissingFonts: Bool {
+        !missingFonts.isEmpty
+    }
+
+    public var isEmpty: Bool {
+        missingFonts.isEmpty && deduplicatedFontsCount == 0 && convertedOutputsCount == 0
+    }
+}
+
+/// Per-file extraction result pairing `ExtractionFileOutcome` with structured Wave 2B metadata
+/// (missing ASS fonts, deduplicated fonts, and converted chapter/subtitle outputs).
+public struct ExtractionFileResult: Equatable, Sendable {
+    public let outcome: ExtractionFileOutcome
+    public let missingFonts: [String]
+    public let deduplicatedFontsCount: Int
+    public let convertedOutputsCount: Int
+
+    public init(
+        outcome: ExtractionFileOutcome,
+        missingFonts: [String] = [],
+        deduplicatedFontsCount: Int = 0,
+        convertedOutputsCount: Int = 0
+    ) {
+        self.outcome = outcome
+        self.missingFonts = missingFonts
+        self.deduplicatedFontsCount = deduplicatedFontsCount
+        self.convertedOutputsCount = convertedOutputsCount
+    }
+
+    public var summary: ExtractionPostProcessingSummary {
+        ExtractionPostProcessingSummary(
+            missingFonts: missingFonts,
+            deduplicatedFontsCount: deduplicatedFontsCount,
+            convertedOutputsCount: convertedOutputsCount
+        )
+    }
 }
 
 public enum LogLevel: String, Sendable {

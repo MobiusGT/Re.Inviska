@@ -1,6 +1,6 @@
 import Foundation
 import os
-import ReInviskaCore
+@testable import ReInviskaCore
 import Testing
 
 @Suite("MKVExtractRunner", .serialized)
@@ -538,6 +538,339 @@ struct MKVExtractRunnerTests {
         let sleeperRes = try await sleeperTask.value
         #expect(sleeperRes.exitCode != 0)
         #expect(ProcessRunner.activeProcessCount == 0)
+    }
+
+    // MARK: - v1.2.0 Wave 2B Runner & Batch Integration Tests
+
+    /// Creates a deterministic mock `mkvextract` executable that inspects CLI arguments and writes
+    /// fixture payloads for tracks, chapters, and attachments to the exact paths `MKVExtractRunner` passes.
+    private static func writeMockMKVExtract(
+        at scriptURL: URL,
+        assPayload: String,
+        chaptersXMLPayload: String,
+        attachmentPayloads: [Int: String]
+    ) throws {
+        let fm = FileManager.default
+        let fixturesDir = scriptURL.deletingLastPathComponent().appendingPathComponent("fixtures-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: fixturesDir, withIntermediateDirectories: true)
+
+        let assFixture = fixturesDir.appendingPathComponent("track.ass")
+        try assPayload.write(to: assFixture, atomically: true, encoding: .utf8)
+
+        let chaptersFixture = fixturesDir.appendingPathComponent("chapters.xml")
+        try chaptersXMLPayload.write(to: chaptersFixture, atomically: true, encoding: .utf8)
+
+        var attCases = ""
+        for (id, content) in attachmentPayloads.sorted(by: { $0.key < $1.key }) {
+            let attFixture = fixturesDir.appendingPathComponent("att_\(id).bin")
+            try Data(content.utf8).write(to: attFixture)
+            attCases += """
+                    \(id)) cp "\(attFixture.path)" "$dest" ;;
+            """
+            attCases += "\n"
+        }
+
+        let script = """
+        #!/bin/sh
+        set -e
+        shift 2
+        mode=""
+        while [ "$#" -gt 0 ]; do
+          arg="$1"
+          shift
+          case "$arg" in
+            tracks|chapters|attachments|tags|cuesheet|timestamps_v2|cues)
+              mode="$arg"
+              continue
+              ;;
+            --raw|--simple)
+              continue
+              ;;
+          esac
+          case "$mode" in
+            tracks)
+              dest="${arg#*:}"
+              cp "\(assFixture.path)" "$dest"
+              ;;
+            chapters)
+              cp "\(chaptersFixture.path)" "$arg"
+              ;;
+            attachments)
+              aid="${arg%%:*}"
+              dest="${arg#*:}"
+              case "$aid" in
+        \(attCases)        *) printf 'FALLBACK_ATT' > "$dest" ;;
+              esac
+              ;;
+          esac
+        done
+        echo '#GUI#progress 100%'
+        exit 0
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+    }
+
+    @Test("Converts staged chapters and ASS subtitles atomically with zero stray XML/ASS or staging files")
+    func endToEndChapterAndSubtitleConversion() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("reinviska-w2b-conv-\(UUID().uuidString)", isDirectory: true)
+        let outDir = workDir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let assScript = """
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize
+        Style: Default,MissingAnimeFont,48
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.20,0:00:03.50,Default,,0,0,0,,{\\fnMissingAnimeFont}Hello\\NWorld
+        Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}
+        """
+        let chaptersXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Chapters>
+          <EditionEntry>
+            <ChapterAtom>
+              <ChapterTimeStart>00:00:00.000000000</ChapterTimeStart>
+              <ChapterDisplay><ChapterString>Opening</ChapterString></ChapterDisplay>
+            </ChapterAtom>
+            <ChapterAtom>
+              <ChapterTimeStart>00:01:30.000000000</ChapterTimeStart>
+              <ChapterDisplay><ChapterString>Part A = Main</ChapterString></ChapterDisplay>
+            </ChapterAtom>
+          </EditionEntry>
+        </Chapters>
+        """
+        let mockExtract = workDir.appendingPathComponent("mock-mkvextract")
+        try Self.writeMockMKVExtract(
+            at: mockExtract,
+            assPayload: assScript,
+            chaptersXMLPayload: chaptersXML,
+            attachmentPayloads: [:]
+        )
+
+        let assTrack = MKVTrack(
+            id: 2,
+            type: .subtitles,
+            typeIndex: 1,
+            codec: "SubStationAlpha",
+            codecID: "S_TEXT/ASS",
+            language: "eng",
+            isSelected: true
+        )
+        let prefs = ExtractionPreferences(
+            checkMissingASSFonts: true,
+            chapterExportFormat: .ffmetadata,
+            subtitleConversionFormat: .webVTT
+        )
+        let plan = ExtractionPlan(
+            sourceURL: workDir.appendingPathComponent("Episode_01.mkv"),
+            outputDirectory: outDir,
+            selectedTracks: [assTrack],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: true,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: prefs
+        )
+
+        let stageSnapshotBefore = Set(
+            (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path))?
+                .filter { $0.hasPrefix("reinviska-stage-") } ?? []
+        )
+
+        let result = try await MKVExtractRunner().extractDetailed(
+            plan: plan,
+            mkvextractURL: mockExtract
+        ) { _ in }
+
+        let stageSnapshotAfter = Set(
+            (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path))?
+                .filter { $0.hasPrefix("reinviska-stage-") } ?? []
+        )
+        #expect(stageSnapshotAfter.subtracting(stageSnapshotBefore).isEmpty)
+
+        // ASS was converted away to WebVTT -> checkMissingASSFonts must NOT warn!
+        #expect(result.outcome == .succeeded)
+        #expect(result.missingFonts.isEmpty)
+        #expect(result.convertedOutputsCount == 2)
+
+        let vttURL = outDir.appendingPathComponent("Episode_01_track2.eng.vtt")
+        let ffmetaURL = outDir.appendingPathComponent("Episode_01_chapters.ffmetadata")
+        #expect(fm.fileExists(atPath: vttURL.path))
+        #expect(fm.fileExists(atPath: ffmetaURL.path))
+        // No stray unconverted .ass or .xml files left behind in outDir
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("Episode_01_track2.eng.ass").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("Episode_01_chapters.xml").path))
+
+        let vttText = try String(contentsOf: vttURL, encoding: .utf8)
+        #expect(vttText.hasPrefix("WEBVTT\n\n"))
+        #expect(vttText.contains("00:00:01.200 --> 00:00:03.500\nHello\nWorld"))
+        #expect(!vttText.contains("m 0 0 l 10 10"))
+
+        let ffmetaText = try String(contentsOf: ffmetaURL, encoding: .utf8)
+        #expect(ffmetaText.hasPrefix(";FFMETADATA1\n"))
+        #expect(ffmetaText.contains("START=0\nEND=90000000000\ntitle=Opening"))
+        #expect(ffmetaText.contains("title=Part A \\= Main"))
+    }
+
+    @MainActor
+    @Test("Batch font deduplication and ASS missing-font analysis work end-to-end across multiple files")
+    func endToEndBatchFontDeduplicationAndMissingFontWarnings() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("reinviska-w2b-batch-\(UUID().uuidString)", isDirectory: true)
+        let outDir = workDir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let assScript = """
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize
+        Style: Default,SharedFont,48
+        Style: Sign,UnattachedSignFont,40
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Dialogue line
+        Dialogue: 0,0:00:02.00,0:00:03.00,Sign,,0,0,0,,Sign text
+        """
+        let mockExtract = workDir.appendingPathComponent("mock-mkvextract")
+        try Self.writeMockMKVExtract(
+            at: mockExtract,
+            assPayload: assScript,
+            chaptersXMLPayload: "<Chapters/>",
+            attachmentPayloads: [
+                1: "SHARED_FONT_BYTES_IDENTICAL",
+                2: "SHARED_FONT_BYTES_IDENTICAL",
+                3: "DIFFERENT_FONT_BYTES_V2"
+            ]
+        )
+
+        let assTrack = MKVTrack(
+            id: 2,
+            type: .subtitles,
+            typeIndex: 1,
+            codec: "SubStationAlpha",
+            codecID: "S_TEXT/ASS",
+            language: "eng",
+            isSelected: true
+        )
+        let prefs = ExtractionPreferences(
+            existingFileBehavior: .autoRename,
+            createSubfolderPerFile: true,
+            deduplicateBatchFonts: true,
+            checkMissingASSFonts: true
+        )
+
+        let file1 = MKVFile(
+            url: workDir.appendingPathComponent("Ep_01.mkv"),
+            tracks: [assTrack],
+            attachments: [
+                MKVAttachment(id: 1, fileName: "SharedFont.ttf", contentType: "font/ttf", isSelected: true)
+            ]
+        )
+        let file2 = MKVFile(
+            url: workDir.appendingPathComponent("Ep_02.mkv"),
+            tracks: [assTrack],
+            attachments: [
+                // Identical bytes under a different name -> must deduplicate AND satisfy SharedFont for Ep_02!
+                MKVAttachment(id: 2, fileName: "SharedFont_Renamed.ttf", contentType: "font/ttf", isSelected: true),
+                // Distinct bytes under same name as Ep_01 -> must auto-rename to SharedFont (1).ttf!
+                MKVAttachment(id: 3, fileName: "SharedFont.ttf", contentType: "font/ttf", isSelected: true),
+                // Unselected MKV metadata attachment satisfying UnattachedSignFont for Ep_02 only!
+                MKVAttachment(id: 4, fileName: "UnattachedSignFont.otf", contentType: "font/otf", isSelected: false)
+            ]
+        )
+
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+
+        let vm = AppViewModel(userDefaults: scratch.defaults)
+        vm.preferences = prefs
+        vm.outputDirectoryPath = outDir.path
+        vm.toolDiscovery = ToolDiscoveryResult(
+            mkvmergeURL: workDir.appendingPathComponent("mock-mkvmerge"),
+            mkvextractURL: mockExtract,
+            source: .customDirectory,
+            installedVersion: "99.0"
+        )
+        vm.files = [file1, file2]
+
+        vm.beginExtraction()
+        await vm.waitForActiveExtraction()
+
+        let runState = vm.batchRunState
+        let summary = vm.lastBatchPostProcessingSummary
+        let missingMap = vm.missingFontsByFileName
+        let logMessages = vm.logs.map(\.message)
+
+        // Ep_01 is missing UnattachedSignFont -> completedWithWarnings(1); Ep_02 has it in MKV metadata -> 0 missing!
+        #expect(runState == .completedWithWarnings(1))
+        #expect(summary.deduplicatedFontsCount == 1)
+        #expect(summary.missingFonts == ["UnattachedSignFont"])
+        #expect(missingMap["Ep_01.mkv"] == ["UnattachedSignFont"])
+        #expect(missingMap["Ep_02.mkv"] == nil)
+        #expect(logMessages.contains { $0.contains("Missing ASS font(s)") && $0.contains("UnattachedSignFont") })
+        #expect(logMessages.contains { $0.contains("Batch font deduplication skipped 1 duplicate font file(s).") })
+
+        // Verify shared Fonts/ directory at <out>/Fonts/ (NOT per-file subfolder) has SharedFont.ttf + SharedFont (1).ttf,
+        // and NOT SharedFont_Renamed.ttf!
+        let sharedFontsDir = outDir.appendingPathComponent("Fonts", isDirectory: true)
+        #expect(fm.fileExists(atPath: sharedFontsDir.appendingPathComponent("SharedFont.ttf").path))
+        #expect(fm.fileExists(atPath: sharedFontsDir.appendingPathComponent("SharedFont (1).ttf").path))
+        #expect(!fm.fileExists(atPath: sharedFontsDir.appendingPathComponent("SharedFont_Renamed.ttf").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("Ep_01/Fonts").path))
+        #expect(fm.fileExists(atPath: outDir.appendingPathComponent("Ep_01/Ep_01_track2.eng.ass").path))
+        #expect(fm.fileExists(atPath: outDir.appendingPathComponent("Ep_02/Ep_02_track2.eng.ass").path))
+    }
+
+    @Test("checkMissingASSFonts == false suppresses missing-font warnings for ASS outputs")
+    func checkMissingASSFontsDisabledSuppressesWarnings() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("reinviska-w2b-nofontwarn-\(UUID().uuidString)", isDirectory: true)
+        let outDir = workDir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let assScript = """
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize
+        Style: Default,TotallyMissingFont,48
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello
+        """
+        let mockExtract = workDir.appendingPathComponent("mock-mkvextract")
+        try Self.writeMockMKVExtract(
+            at: mockExtract,
+            assPayload: assScript,
+            chaptersXMLPayload: "<Chapters/>",
+            attachmentPayloads: [:]
+        )
+
+        let plan = ExtractionPlan(
+            sourceURL: workDir.appendingPathComponent("Ep.mkv"),
+            outputDirectory: outDir,
+            selectedTracks: [
+                MKVTrack(id: 0, type: .subtitles, typeIndex: 1, codec: "ASS", codecID: "S_TEXT/ASS", language: "eng", isSelected: true)
+            ],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: false,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: ExtractionPreferences(checkMissingASSFonts: false)
+        )
+
+        let result = try await MKVExtractRunner().extractDetailed(plan: plan, mkvextractURL: mockExtract) { _ in }
+        #expect(result.outcome == .succeeded)
+        #expect(result.missingFonts.isEmpty)
     }
 }
 
@@ -1321,6 +1654,158 @@ struct ParallelMKVExtractRunnerTests {
             #expect(!name.unicodeScalars.contains(UnicodeScalar(0x202E)!))
             let key = output.path.folding(options: .caseInsensitive, locale: nil)
             #expect(foldedKeys.insert(key).inserted, "Duplicate APFS case-folded/canonical path: \(output.path)")
+        }
+    }
+
+    // MARK: v1.2.0 Wave 2B — Plan Resolution for Conversions & Deduplicated Fonts
+
+    @Test(
+        "resolvePlan uses target chapter export extension, omits --simple, and records chapterConversion",
+        arguments: [
+            (ChapterExportFormat.ffmetadata, "/Out/Episode_01_chapters.ffmetadata"),
+            (.youtubeTimestamps, "/Out/Episode_01_chapters.txt"),
+            (.podcastJSON, "/Out/Episode_01_chapters.json"),
+            (.cue, "/Out/Episode_01_chapters.cue")
+        ]
+    )
+    func resolvePlanChapterConversions(exportFormat: ChapterExportFormat, expectedPath: String) {
+        let prefs = ExtractionPreferences(
+            chapterFormat: .ogmSimple,
+            chapterExportFormat: exportFormat
+        )
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [], allMetadata: false, preferences: prefs),
+            fileExists: { _ in false }
+        )
+        #expect(!resolved.hasWork)
+
+        let chapPlan = ExtractionPlan(
+            sourceURL: URL(fileURLWithPath: "/Videos/Episode_01.mkv"),
+            outputDirectory: Self.outDir,
+            selectedTracks: [],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: true,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: prefs
+        )
+        let chapResolved = MKVExtractRunner.resolvePlan(chapPlan, fileExists: { _ in false })
+        #expect(chapResolved.hasWork)
+        #expect(chapResolved.needsStaging)
+        #expect(!chapResolved.arguments.contains("--simple"))
+        #expect(chapResolved.outputFiles.map(\.path) == [expectedPath])
+        #expect(chapResolved.chapterConversion?.targetFormat == exportFormat)
+        #expect(chapResolved.chapterConversion?.destinationURL.path == expectedPath)
+        #expect(chapResolved.arguments[chapResolved.chapterConversion!.argumentIndex] == expectedPath)
+    }
+
+    @Test("resolvePlan resolves converted subtitle extensions, disambiguates post-conversion collisions, and skips bitmaps")
+    func resolvePlanSubtitleConversionsAndDisambiguation() {
+        let assTrack = MKVTrack(
+            id: 3,
+            type: .subtitles,
+            typeIndex: 1,
+            codec: "SubStationAlpha",
+            codecID: "S_TEXT/ASS",
+            language: "eng",
+            isSelected: true
+        )
+        let srtTrack = Self.subtitle(2, language: "eng")
+        let pgsTrack = MKVTrack(
+            id: 4,
+            type: .subtitles,
+            typeIndex: 2,
+            codec: "HDMV PGS",
+            codecID: "S_HDMV/PGS",
+            language: "eng",
+            isSelected: true
+        )
+
+        let prefs = ExtractionPreferences(
+            filenameStyle: .mediaServer,
+            subtitleConversionFormat: .srt
+        )
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [srtTrack, assTrack, pgsTrack], preferences: prefs),
+            fileExists: { _ in false }
+        )
+
+        #expect(resolved.outputFiles.map(\.lastPathComponent) == [
+            "Episode_01.eng.srt",
+            "Episode_01_track3.eng.srt",
+            "Episode_01.eng.sup"
+        ])
+        #expect(resolved.subtitleConversions.count == 1)
+        #expect(resolved.subtitleConversions[0].trackID == 3)
+        #expect(resolved.subtitleConversions[0].sourceExtension == "ass")
+        #expect(resolved.subtitleConversions[0].targetFormat == .srt)
+        #expect(resolved.subtitleConversions[0].destinationURL.lastPathComponent == "Episode_01_track3.eng.srt")
+        // Converted ASS must NOT appear in assSubtitleOutputs
+        #expect(resolved.assSubtitleOutputs.isEmpty)
+    }
+
+    @Test("resolvePlan routes deduplicated font attachments to shared <rootOut>/Fonts/ even with createSubfolderPerFile")
+    func resolvePlanBatchFontDeduplicationRouting() {
+        let font = MKVAttachment(id: 1, fileName: "NotoSans.ttf", contentType: "font/ttf", isSelected: true)
+        let cover = MKVAttachment(id: 2, fileName: "cover.jpg", contentType: "image/jpeg", isSelected: true)
+        let prefs = ExtractionPreferences(
+            extractAttachmentsToFontsFolder: false,
+            createSubfolderPerFile: true,
+            deduplicateBatchFonts: true
+        )
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [Self.subtitle(3)], attachments: [font, cover], preferences: prefs),
+            fileExists: { _ in false }
+        )
+
+        #expect(resolved.requiresFontsSubfolder)
+        #expect(resolved.deduplicatedFonts.count == 1)
+        #expect(resolved.deduplicatedFonts[0].expectedDestinationURL.path == "/Out/Fonts/NotoSans.ttf")
+        #expect(resolved.outputFiles.map(\.path) == [
+            "/Out/Episode_01/Episode_01_track3.eng.srt",
+            "/Out/Fonts/NotoSans.ttf",
+            "/Out/Episode_01/cover.jpg"
+        ])
+        #expect(resolved.requiredDirectories.map(\.path).contains("/Out/Fonts"))
+        #expect(resolved.requiredDirectories.map(\.path).contains("/Out/Episode_01"))
+    }
+
+    @Test("Pre-launch link guard rejects symlinks at converted chapter and subtitle destinations")
+    func convertedDestinationLinkGuard() async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("reinviska-conv-link-\(UUID().uuidString)", isDirectory: true)
+        let outDir = work.appendingPathComponent("out", isDirectory: true)
+        let outside = work.appendingPathComponent("outside.txt")
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: outside)
+        defer { try? fm.removeItem(at: work) }
+
+        let symlinkChapter = outDir.appendingPathComponent("Episode_01_chapters.ffmetadata").standardizedFileURL
+        try fm.createSymbolicLink(at: symlinkChapter, withDestinationURL: outside)
+
+        let plan = ExtractionPlan(
+            sourceURL: work.appendingPathComponent("Episode_01.mkv"),
+            outputDirectory: outDir,
+            selectedTracks: [],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: true,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: ExtractionPreferences(
+                existingFileBehavior: .overwrite,
+                chapterExportFormat: .ffmetadata
+            )
+        )
+
+        await #expect(throws: MKVExtractRunnerError.unsafeOutputFile(path: symlinkChapter.path)) {
+            _ = try await MKVExtractRunner().extractDetailed(
+                plan: plan,
+                mkvextractURL: work.appendingPathComponent("missing-mkvextract")
+            ) { _ in }
         }
     }
 }

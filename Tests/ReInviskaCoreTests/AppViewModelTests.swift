@@ -1490,4 +1490,682 @@ extension AppViewModelTests {
             #expect(vm.hasAnyCheckedItem == true)
         }
     }
+
+    // MARK: - v1.2.0 Wave 3A: Preferences, Pre-Flight, Concurrency, Retry, Log, Relaunch, Drag & AppIntents
+
+    @Suite("v1.2.0 Wave 3A preferences persistence & migration")
+    @MainActor
+    struct Wave3PreferencesPersistence {
+        @Test("Persists and reloads all Wave 3A preferences, clamps delay 2...30, and migrates v1.1/v1.2 defaults safely")
+        func wave3PersistenceAndMigration() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let defaults = scratch.defaults
+
+            // 1. Legacy v1.1/v1.2 install with no Wave 3 keys + invalid raw progressBarStyle.
+            defaults.set(false, forKey: UserDefaultsKey.autoExpandFiles)
+            defaults.set(FilenameStyle.mediaServer.rawValue, forKey: UserDefaultsKey.filenameStyle)
+            defaults.set(true, forKey: UserDefaultsKey.deduplicateBatchFonts)
+            defaults.set("holographic", forKey: UserDefaultsKey.progressBarStyle)
+
+            let migrated = ExtractionPreferences.load(from: defaults)
+            #expect(migrated.autoExpandFiles == false)
+            #expect(migrated.filenameStyle == .mediaServer)
+            #expect(migrated.deduplicateBatchFonts == true)
+            #expect(migrated.progressBarStyle == .modern)
+            #expect(migrated.modernProgressManualDismissOnly == false)
+            #expect(migrated.modernProgressDismissAfterDelay == true)
+            #expect(migrated.modernProgressDismissDelaySeconds == 10)
+            #expect(migrated.modernProgressDismissOnClickOutside == false)
+            #expect(migrated.modernProgressDismissOnAddFiles == true)
+            #expect(migrated.allowConcurrentSSDExtraction == true)
+            #expect(migrated.restoreFileListAtRelaunch == false)
+            #expect(migrated.sendCompletionNotification == false)
+
+            // 2. Round-trip custom Wave 3 values through AppViewModel, UserDefaults, and Codable.
+            let vm = AppViewModel(userDefaults: defaults)
+            vm.preferences = ExtractionPreferences(
+                progressBarStyle: .classic,
+                modernProgressManualDismissOnly: true,
+                modernProgressDismissAfterDelay: false,
+                modernProgressDismissDelaySeconds: 99, // clamps to 30
+                modernProgressDismissOnClickOutside: true,
+                modernProgressDismissOnAddFiles: false,
+                allowConcurrentSSDExtraction: false,
+                restoreFileListAtRelaunch: true,
+                sendCompletionNotification: true
+            )
+
+            #expect(vm.preferences.modernProgressDismissDelaySeconds == 30)
+            let reloaded = AppViewModel(userDefaults: defaults)
+            #expect(reloaded.preferences == vm.preferences)
+
+            // Out-of-range low delay in defaults clamps to 2.
+            defaults.set(0, forKey: UserDefaultsKey.modernProgressDismissDelaySeconds)
+            #expect(ExtractionPreferences.load(from: defaults).modernProgressDismissDelaySeconds == 2)
+
+            // Lenient JSON Codable decoding for legacy payloads missing Wave 3 fields.
+            let legacyJSON = Data(#"{"filenameStyle":"mediaServer","deduplicateBatchFonts":true}"#.utf8)
+            let decoded = try JSONDecoder().decode(ExtractionPreferences.self, from: legacyJSON)
+            #expect(decoded.filenameStyle == .mediaServer)
+            #expect(decoded.deduplicateBatchFonts == true)
+            #expect(decoded.progressBarStyle == .modern)
+            #expect(decoded.modernProgressDismissDelaySeconds == 10)
+            #expect(decoded.sendCompletionNotification == false)
+        }
+    }
+
+    @Suite("v1.2.0 Wave 3A byte-weighted progress, ETA & pre-flight summary")
+    @MainActor
+    struct PreFlightAndByteWeightedProgress {
+        private struct AlwaysLocalSSD: VolumeLocalityChecking {
+            func volumeCharacteristics(for url: URL) -> VolumeCharacteristics? {
+                VolumeCharacteristics(isLocal: true, isInternal: true)
+            }
+        }
+
+        @Test("Pre-flight summary computes bytes with track/attachment/fileSize/1-byte fallbacks, collisions, and low-space warnings")
+        func preFlightSummaryAndDiskSpaceWarning() throws {
+            let fm = FileManager.default
+            let work = fm.temporaryDirectory.appendingPathComponent("reinviska-preflight-\(UUID().uuidString)", isDirectory: true)
+            let outDir = work.appendingPathComponent("out", isDirectory: true)
+            try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: work) }
+
+            let fileAURL = work.appendingPathComponent("MovieA.mkv")
+            let fileBURL = work.appendingPathComponent("MovieB.mkv")
+            try Data(repeating: 0xAA, count: 4_096).write(to: fileAURL)
+            try Data(repeating: 0xBB, count: 8_192).write(to: fileBURL)
+
+            // Pre-create one colliding output on disk.
+            try Data("existing".utf8).write(to: outDir.appendingPathComponent("MovieA_track1.eng.srt"))
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+
+            // Simulate tight disk space: only 500,000 bytes free.
+            let storage = VolumeStorageService(
+                localityChecker: AlwaysLocalSSD(),
+                availableDiskBytesProvider: { _ in 500_000 }
+            )
+            let vm = AppViewModel(
+                userDefaults: scratch.defaults,
+                volumeStorageService: storage
+            )
+            vm.outputDirectoryPath = outDir.path
+
+            let fileA = MKVFile(
+                url: fileAURL,
+                tracks: [
+                    MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", language: "eng", tagNumberOfBytes: 400_000, isSelected: true)
+                ],
+                attachments: [
+                    MKVAttachment(id: 1, fileName: "Font.ttf", size: 200_000, isSelected: true)
+                ]
+            )
+            // fileB has no tagNumberOfBytes -> falls back to on-disk fileSize (8_192).
+            let fileB = MKVFile(
+                url: fileBURL,
+                tracks: [
+                    MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", language: "eng", tagNumberOfBytes: nil, isSelected: true)
+                ]
+            )
+            // fileC has neither tag bytes nor an on-disk file -> falls back to safe 1-byte floor.
+            let fileC = MKVFile(
+                url: work.appendingPathComponent("MissingSize.mkv"),
+                tracks: [
+                    MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", language: "eng", tagNumberOfBytes: nil, isSelected: true)
+                ]
+            )
+
+            vm.files = [fileA, fileB, fileC]
+
+            let summary = vm.preFlightSummary
+            #expect(summary.fileCount == 3)
+            #expect(summary.outputCount == 4)
+            #expect(summary.estimatedBytes == 400_000 + 200_000 + 8_192 + 1)
+            #expect(summary.collisionCount == 1)
+            #expect(summary.collisionPolicy == .autoRename)
+            #expect(summary.availableDiskBytes == 500_000)
+            #expect(summary.hasInsufficientDiskSpace == true)
+            #expect(summary.formattedSummary.contains("3 files"))
+            #expect(summary.formattedSummary.contains("4 outputs"))
+            #expect(summary.formattedSummary.contains("1 collision -> Auto-rename"))
+
+            // Changing collision policy to .skip updates preFlightSummary immediately.
+            vm.preferences.existingFileBehavior = .skip
+            #expect(vm.preFlightSummary.collisionPolicy == .skip)
+            #expect(vm.preFlightSummary.outputCount == 3)
+            #expect(vm.preFlightSummary.collisionCount == 1)
+            #expect(vm.preFlightSummary.formattedSummary.contains("1 collision -> Skip"))
+        }
+
+        @Test("Overall progress is byte-weighted and ETA smooths once elapsed >= 1.0s and resets on completion")
+        func byteWeightedProgressAndSmoothedETA() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let clock = TestClock()
+            let vm = AppViewModel(
+                userDefaults: scratch.defaults,
+                now: { clock.now() }
+            )
+
+            let smallID = UUID()
+            let largeID = UUID()
+            vm.configureProgressSessionForTesting(
+                weights: [smallID: 100_000_000, largeID: 900_000_000],
+                startedAt: clock.now()
+            )
+
+            // At 0% progress -> ETA nil.
+            #expect(vm.overallBatchProgress == 0.0)
+            #expect(vm.estimatedTimeRemaining == nil)
+
+            // Small file (10% of total bytes) completes at t = 0.5s (< 1.0s) -> overall = 0.10, ETA still nil.
+            clock.advance(by: 0.5)
+            vm.updateWorkerProgress(fileID: smallID, fraction: 1.0)
+            #expect(abs(vm.overallBatchProgress - 0.10) < 0.0001)
+            #expect(vm.estimatedTimeRemaining == nil)
+
+            // At t = 2.0s, large file hits 11.111...% -> total progress = 0.20 -> raw ETA = 2.0 * (0.8 / 0.2) = 8.0s.
+            clock.advance(by: 1.5)
+            vm.updateWorkerProgress(fileID: largeID, fraction: 1.0 / 9.0)
+            #expect(abs(vm.overallBatchProgress - 0.20) < 0.0001)
+            let eta1 = try #require(vm.estimatedTimeRemaining)
+            #expect(abs(eta1 - 8.0) < 0.05)
+
+            // At t = 4.0s, large file hits 4/9 -> total progress = 0.50 -> raw ETA = 4.0s -> EMA (0.3*4 + 0.7*8) = 6.8s.
+            clock.advance(by: 2.0)
+            vm.updateWorkerProgress(fileID: largeID, fraction: 4.0 / 9.0)
+            #expect(abs(vm.overallBatchProgress - 0.50) < 0.0001)
+            let eta2 = try #require(vm.estimatedTimeRemaining)
+            #expect(abs(eta2 - 6.8) < 0.05)
+
+            // At 100% -> ETA clears to nil.
+            clock.advance(by: 1.0)
+            vm.updateWorkerProgress(fileID: largeID, fraction: 1.0)
+            #expect(abs(vm.overallBatchProgress - 1.0) < 0.0001)
+            #expect(vm.estimatedTimeRemaining == nil)
+        }
+    }
+
+    @Suite("v1.2.0 Wave 3A SSD concurrency, retry, log export, relaunch, drag export & AppIntents")
+    @MainActor
+    struct Wave3WorkflowsAndIntegrations {
+        private struct AlwaysSSDChecker: VolumeLocalityChecking {
+            func volumeCharacteristics(for url: URL) -> VolumeCharacteristics? {
+                VolumeCharacteristics(isLocal: true, isInternal: true)
+            }
+        }
+
+        private static func makeTempDir(_ name: String) throws -> URL {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("reinviska-w3-\(name)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+
+        private static func writeExecutable(_ script: String, at url: URL) throws {
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        @Test("2-file concurrent SSD extraction overlaps safely with zero cross-file collision overwrites")
+        func concurrentSSDExtractionZeroCollisions() async throws {
+            let work = try Self.makeTempDir("ssd-concurrency")
+            defer { try? FileManager.default.removeItem(at: work) }
+
+            let dirA = work.appendingPathComponent("DirA", isDirectory: true)
+            let dirB = work.appendingPathComponent("DirB", isDirectory: true)
+            let outDir = work.appendingPathComponent("Out", isDirectory: true)
+            let stateDir = work.appendingPathComponent("State", isDirectory: true)
+            for dir in [dirA, dirB, outDir, stateDir] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            // Two identically named MKVs in different source folders targeting the SAME output folder.
+            let mkvA = dirA.appendingPathComponent("Episode.mkv")
+            let mkvB = dirB.appendingPathComponent("Episode.mkv")
+            try Data("A".utf8).write(to: mkvA)
+            try Data("B".utf8).write(to: mkvB)
+
+            // Mock mkvextract tracks simultaneous workers via marker files and writes source-specific payload.
+            let mockExtract = work.appendingPathComponent("mock-mkvextract-concurrent")
+            let script = """
+            #!/bin/sh
+            SRC="$1"
+            DEST_SPEC="$4"
+            DEST_PATH="${DEST_SPEC#*:}"
+            MARKER="\(stateDir.path)/active_$$"
+            touch "$MARKER"
+            COUNT=$(ls -1 "\(stateDir.path)"/active_* 2>/dev/null | wc -l | tr -d ' ')
+            echo "$COUNT" >> "\(stateDir.path)/peaks.log"
+            sleep 0.12
+            COUNT2=$(ls -1 "\(stateDir.path)"/active_* 2>/dev/null | wc -l | tr -d ' ')
+            echo "$COUNT2" >> "\(stateDir.path)/peaks.log"
+            printf "payload-from:%s" "$SRC" > "$DEST_PATH"
+            rm -f "$MARKER"
+            echo "#GUI#progress 100%"
+            exit 0
+            """
+            try Self.writeExecutable(script, at: mockExtract)
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(
+                userDefaults: scratch.defaults,
+                volumeStorageService: VolumeStorageService(localityChecker: AlwaysSSDChecker()),
+                sleepForDuration: { _ in try await Task.sleep(for: .seconds(60)) }
+            )
+            vm.toolDiscovery = ToolDiscoveryResult(
+                mkvmergeURL: work.appendingPathComponent("unused"),
+                mkvextractURL: mockExtract,
+                source: .customDirectory,
+                installedVersion: "99.0"
+            )
+            vm.outputDirectoryPath = outDir.path
+            vm.preferences.allowConcurrentSSDExtraction = true
+            // Even with .overwrite, cross-file batch reservation must prevent File B overwriting File A.
+            vm.preferences.existingFileBehavior = .overwrite
+
+            let track = MKVTrack(
+                id: 0,
+                type: .subtitles,
+                typeIndex: 1,
+                codec: "SubRip/SRT",
+                codecID: "S_TEXT/UTF8",
+                language: "eng",
+                tagNumberOfBytes: 100_000,
+                isSelected: true
+            )
+            vm.files = [
+                MKVFile(url: mkvA, tracks: [track]),
+                MKVFile(url: mkvB, tracks: [track])
+            ]
+
+            vm.beginExtraction()
+            #expect(vm.activeExtractionConcurrency == 2)
+            await vm.waitForActiveExtraction()
+            vm.dismissModernProgressTray()
+
+            // Verify both workers overlapped concurrently.
+            let peaksText = try String(contentsOf: stateDir.appendingPathComponent("peaks.log"), encoding: .utf8)
+            let peakCount = peaksText.split(separator: "\n").compactMap { Int($0) }.max() ?? 0
+            #expect(peakCount == 2)
+
+            // Verify BOTH distinct outputs exist and neither overwrote the other.
+            let out1 = outDir.appendingPathComponent("Episode_track0.eng.srt")
+            let out2 = outDir.appendingPathComponent("Episode_track0.eng (1).srt")
+            #expect(FileManager.default.fileExists(atPath: out1.path))
+            #expect(FileManager.default.fileExists(atPath: out2.path))
+            let content1 = try String(contentsOf: out1, encoding: .utf8)
+            let content2 = try String(contentsOf: out2, encoding: .utf8)
+            #expect(Set([content1, content2]) == Set([
+                "payload-from:\(mkvA.standardizedFileURL.path)",
+                "payload-from:\(mkvB.standardizedFileURL.path)"
+            ]))
+        }
+
+        @Test("retryFailedExtractions re-runs only failed files while preserving exact selection state")
+        func retryFailedExtractionsOnlyReRunsFailedFiles() async throws {
+            let work = try Self.makeTempDir("retry-failed")
+            defer { try? FileManager.default.removeItem(at: work) }
+
+            let fileAURL = work.appendingPathComponent("Good.mkv")
+            let fileBURL = work.appendingPathComponent("Flaky.mkv")
+            try Data("A".utf8).write(to: fileAURL)
+            try Data("B".utf8).write(to: fileBURL)
+
+            let runsLog = work.appendingPathComponent("runs.log")
+            let flagFile = work.appendingPathComponent("fail-flaky.flag")
+            try Data("1".utf8).write(to: flagFile)
+
+            let mockExtract = work.appendingPathComponent("mock-mkvextract-selective")
+            let script = """
+            #!/bin/sh
+            SRC="$1"
+            echo "$(basename "$SRC")" >> "\(runsLog.path)"
+            if [ "$(basename "$SRC")" = "Flaky.mkv" ] && [ -f "\(flagFile.path)" ]; then
+              echo "#GUI#error transient failure"
+              exit 2
+            fi
+            echo "#GUI#progress 100%"
+            exit 0
+            """
+            try Self.writeExecutable(script, at: mockExtract)
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(
+                userDefaults: scratch.defaults,
+                sleepForDuration: { _ in try await Task.sleep(for: .seconds(60)) }
+            )
+            vm.toolDiscovery = ToolDiscoveryResult(
+                mkvmergeURL: work.appendingPathComponent("unused"),
+                mkvextractURL: mockExtract,
+                source: .customDirectory,
+                installedVersion: "99.0"
+            )
+            vm.outputDirectoryPath = work.appendingPathComponent("out", isDirectory: true).path
+            vm.preferences.allowConcurrentSSDExtraction = false
+
+            let fileA = MKVFile(
+                url: fileAURL,
+                tracks: [
+                    MKVTrack(id: 0, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", language: "eng", isSelected: true)
+                ]
+            )
+            let fileB = MKVFile(
+                url: fileBURL,
+                tracks: [
+                    MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC", codecID: "V_MPEGH/ISO/HEVC", isSelected: false),
+                    MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", language: "jpn", isSelected: true)
+                ],
+                chaptersCount: 5,
+                extractChapters: true
+            )
+            vm.files = [fileA, fileB]
+
+            vm.beginExtraction()
+            await vm.waitForActiveExtraction()
+
+            #expect(vm.batchRunState == .failed(1))
+            #expect(vm.failedFileIDs == [fileB.id])
+            #expect(vm.canRetryFailed == true)
+
+            // Clear the failure flag and retry ONLY failed files.
+            try FileManager.default.removeItem(at: flagFile)
+            try Data().write(to: runsLog)
+
+            vm.retryFailedExtractions()
+            await vm.waitForActiveExtraction()
+            vm.dismissModernProgressTray()
+
+            let retriedNames = try String(contentsOf: runsLog, encoding: .utf8)
+                .split(separator: "\n")
+                .map(String.init)
+            #expect(retriedNames == ["Flaky.mkv"])
+            #expect(vm.failedFileIDs.isEmpty)
+            #expect(vm.canRetryFailed == false)
+            #expect(vm.hasCompletedExtraction == true)
+            // Exact selection state on fileB stayed preserved.
+            #expect(vm.files[1].tracks.map(\.isSelected) == [false, true])
+            #expect(vm.files[1].extractChapters == true)
+        }
+
+        @Test("saveExtractionLog writes timestamped UTF-8 plain text header and formatted entries atomically")
+        func saveExtractionLogToTxt() throws {
+            let work = try Self.makeTempDir("savelog")
+            defer { try? FileManager.default.removeItem(at: work) }
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let clock = TestClock()
+            let vm = AppViewModel(userDefaults: scratch.defaults, now: { clock.now() })
+            vm.appendLog(.command, "mkvextract /Sample.mkv --gui-mode tracks 1:/Out.srt")
+            vm.appendLog(.info, "Extracted track 1")
+            vm.appendLog(.warning, "Missing font")
+            vm.appendLog(.error, "Disk full")
+
+            let logURL = work.appendingPathComponent("extraction-log.txt")
+            try vm.saveExtractionLog(to: logURL)
+
+            let saved = try String(contentsOf: logURL, encoding: .utf8)
+            #expect(saved.contains("Re:Inviska Extraction Log"))
+            #expect(saved.contains("Exported:"))
+            #expect(saved.contains("Entries: 4"))
+            #expect(saved.contains("[CMD] mkvextract /Sample.mkv --gui-mode tracks 1:/Out.srt"))
+            #expect(saved.contains("[INFO] Extracted track 1"))
+            #expect(saved.contains("[WARN] Missing font"))
+            #expect(saved.contains("[ERR] Disk full"))
+            #expect(saved.hasSuffix("\n"))
+        }
+
+        @Test("Relaunch file-list persistence saves paths, filters missing files on restore, and clears when disabled")
+        func relaunchFileListPersistenceAndFiltering() async throws {
+            let work = try Self.makeTempDir("relaunch")
+            defer { try? FileManager.default.removeItem(at: work) }
+
+            let mockMerge = work.appendingPathComponent("mock-mkvmerge")
+            let mergeScript = """
+            #!/bin/sh
+            cat <<'JSON'
+            {
+              "container": { "recognized": true, "supported": true, "type": "Matroska" },
+              "tracks": [
+                { "id": 0, "type": "subtitles", "codec": "SubRip/SRT", "properties": { "codec_id": "S_TEXT/UTF8", "language": "eng" } }
+              ]
+            }
+            JSON
+            """
+            try Self.writeExecutable(mergeScript, at: mockMerge)
+
+            let existingMKV = work.appendingPathComponent("Survives.mkv")
+            let deletedMKV = work.appendingPathComponent("Vanished.mkv")
+            try Data("A".utf8).write(to: existingMKV)
+            try Data("B".utf8).write(to: deletedMKV)
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.toolDiscovery = ToolDiscoveryResult(
+                mkvmergeURL: mockMerge,
+                mkvextractURL: work.appendingPathComponent("unused"),
+                source: .customDirectory,
+                installedVersion: "99.0"
+            )
+
+            // Disabled by default -> does not store paths.
+            vm.files = [MKVFile(url: existingMKV), MKVFile(url: deletedMKV)]
+            #expect(scratch.defaults.stringArray(forKey: UserDefaultsKey.persistedFileListPaths) == nil)
+
+            // Enabling immediately persists loaded paths.
+            vm.preferences.restoreFileListAtRelaunch = true
+            let stored = scratch.defaults.stringArray(forKey: UserDefaultsKey.persistedFileListPaths) ?? []
+            #expect(stored == [existingMKV.standardizedFileURL.path, deletedMKV.standardizedFileURL.path])
+
+            // Delete one file before simulated relaunch.
+            try FileManager.default.removeItem(at: deletedMKV)
+
+            let relaunched = AppViewModel(userDefaults: scratch.defaults)
+            relaunched.toolDiscovery = vm.toolDiscovery
+            await relaunched.restorePersistedFilesIfEnabled()
+
+            #expect(relaunched.files.map(\.fileName) == ["Survives.mkv"])
+            #expect(scratch.defaults.stringArray(forKey: UserDefaultsKey.persistedFileListPaths) == [
+                existingMKV.standardizedFileURL.path
+            ])
+
+            // Toggling off clears stored paths immediately.
+            relaunched.preferences.restoreFileListAtRelaunch = false
+            #expect(scratch.defaults.stringArray(forKey: UserDefaultsKey.persistedFileListPaths) == nil)
+        }
+
+        @Test("TrackDragExportService exports single track, attachment, chapters, and tags into isolated temp directories")
+        func singleItemDragExport() async throws {
+            let work = try Self.makeTempDir("drag-export")
+            defer { try? FileManager.default.removeItem(at: work) }
+
+            let mkvURL = work.appendingPathComponent("Episode_01.mkv")
+            try Data("mkv".utf8).write(to: mkvURL)
+
+            // Mock mkvextract parses tracks/attachments/chapters/tags destinations and writes sample bytes.
+            let mockExtract = work.appendingPathComponent("mock-mkvextract-drag")
+            let script = """
+            #!/bin/sh
+            MODE="$3"
+            SPEC="$4"
+            case "$MODE" in
+              tracks|attachments)
+                OUT="${SPEC#*:}"
+                ;;
+              chapters|tags)
+                OUT="$SPEC"
+                ;;
+              *)
+                exit 2
+                ;;
+            esac
+            printf "exported:%s" "$MODE" > "$OUT"
+            echo "#GUI#progress 100%"
+            exit 0
+            """
+            try Self.writeExecutable(script, at: mockExtract)
+
+            let track = MKVTrack(id: 2, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", language: "eng")
+            let attachment = MKVAttachment(id: 7, fileName: "CustomFont.ttf", contentType: "font/ttf")
+            let file = MKVFile(url: mkvURL, tracks: [track], chaptersCount: 4, hasTags: true, attachments: [attachment])
+
+            let service = TrackDragExportService(baseTemporaryDirectory: work)
+            let prefs = ExtractionPreferences(extractAttachmentsToFontsFolder: true, createSubfolderPerFile: true)
+
+            let trackResult = try await service.exportItem(.track(track), from: file, preferences: prefs, mkvextractURL: mockExtract)
+            #expect(trackResult.exportedFileURL.lastPathComponent == "Episode_01_track2.eng.srt")
+            #expect(try String(contentsOf: trackResult.exportedFileURL, encoding: .utf8) == "exported:tracks")
+            #expect(trackResult.exportedFileURL.deletingLastPathComponent().standardizedFileURL == trackResult.stagingDirectory)
+
+            let attResult = try await service.exportItem(.attachment(attachment), from: file, preferences: prefs, mkvextractURL: mockExtract)
+            #expect(attResult.exportedFileURL.lastPathComponent == "CustomFont.ttf")
+            #expect(try String(contentsOf: attResult.exportedFileURL, encoding: .utf8) == "exported:attachments")
+
+            let chapResult = try await service.exportItem(.chapters, from: file, preferences: prefs, mkvextractURL: mockExtract)
+            #expect(chapResult.exportedFileURL.lastPathComponent == "Episode_01_chapters.xml")
+            #expect(try String(contentsOf: chapResult.exportedFileURL, encoding: .utf8) == "exported:chapters")
+
+            let tagsResult = try await service.exportItem(.tags, from: file, preferences: prefs, mkvextractURL: mockExtract)
+            #expect(tagsResult.exportedFileURL.lastPathComponent == "Episode_01_tags.xml")
+            #expect(try String(contentsOf: tagsResult.exportedFileURL, encoding: .utf8) == "exported:tags")
+
+            // Invalid item (no chapters on file) throws cleanly.
+            let emptyFile = MKVFile(url: mkvURL, chaptersCount: 0, hasTags: false)
+            await #expect(throws: TrackDragExportError.self) {
+                _ = try await service.exportItem(.chapters, from: emptyFile, preferences: prefs, mkvextractURL: mockExtract)
+            }
+        }
+
+        @Test("ExtractWithPresetIntent resolves presets deterministically and executes end-to-end extraction")
+        func extractWithPresetIntentResolutionAndExecution() async throws {
+            let engSubsPreset = SelectionPreset(
+                name: "English Subs",
+                rules: [SelectionRule(trackType: .subtitles, language: "en")],
+                selectChapters: true
+            )
+            let jpAudioPreset = SelectionPreset(
+                name: "Japanese Audio",
+                rules: [SelectionRule(trackType: .audio, language: "ja")]
+            )
+
+            var prefs = ExtractionPreferences(
+                savedSelectionPresets: [engSubsPreset, jpAudioPreset],
+                autoApplySelectionPresetID: jpAudioPreset.id
+            )
+
+            // 1. Named preset matches case-insensitively.
+            #expect(
+                ExtractWithPresetIntent.resolvePreset(named: "  english subs ", preferences: prefs)
+                == .matchedPreset(engSubsPreset)
+            )
+            // 2. Unknown preset name returns .presetNotFound.
+            #expect(
+                ExtractWithPresetIntent.resolvePreset(named: "Nonexistent", preferences: prefs)
+                == .presetNotFound("Nonexistent")
+            )
+            // 3. Nil/blank name falls back to configured autoApplySelectionPresetID.
+            #expect(
+                ExtractWithPresetIntent.resolvePreset(named: nil, preferences: prefs)
+                == .matchedPreset(jpAudioPreset)
+            )
+            // 4. Without autoApplySelectionPresetID, blank name falls back to all subtitles.
+            prefs.autoApplySelectionPresetID = nil
+            #expect(
+                ExtractWithPresetIntent.resolvePreset(named: "   ", preferences: prefs)
+                == .fallbackAllSubtitles
+            )
+
+            // 5. End-to-end execution via mock tools.
+            let work = try Self.makeTempDir("intent")
+            defer { try? FileManager.default.removeItem(at: work) }
+            let outDir = work.appendingPathComponent("out", isDirectory: true)
+            let mkvURL = work.appendingPathComponent("Anime_01.mkv")
+            try Data("dummy".utf8).write(to: mkvURL)
+
+            let mockMerge = work.appendingPathComponent("mock-mkvmerge")
+            let mergeScript = """
+            #!/bin/sh
+            cat <<'JSON'
+            {
+              "container": { "recognized": true, "supported": true, "type": "Matroska" },
+              "tracks": [
+                { "id": 0, "type": "audio", "codec": "FLAC", "properties": { "codec_id": "A_FLAC", "language": "jpn" } },
+                { "id": 1, "type": "subtitles", "codec": "SubRip/SRT", "properties": { "codec_id": "S_TEXT/UTF8", "language": "eng" } }
+              ],
+              "chapters": [{ "num_entries": 3 }]
+            }
+            JSON
+            """
+            try Self.writeExecutable(mergeScript, at: mockMerge)
+
+            let mockExtract = work.appendingPathComponent("mock-mkvextract")
+            let extractScript = """
+            #!/bin/sh
+            shift 2
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                tracks)
+                  shift
+                  OUT="${1#*:}"
+                  printf "sub" > "$OUT"
+                  ;;
+                chapters)
+                  shift
+                  printf "<Chapters/>" > "$1"
+                  ;;
+              esac
+              shift
+            done
+            echo "#GUI#progress 100%"
+            exit 0
+            """
+            try Self.writeExecutable(extractScript, at: mockExtract)
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            prefs.persist(to: scratch.defaults)
+
+            let tools = ToolDiscoveryResult(
+                mkvmergeURL: mockMerge,
+                mkvextractURL: mockExtract,
+                source: .customDirectory,
+                installedVersion: "99.0"
+            )
+
+            let loadedPrefs = ExtractionPreferences.load(from: scratch.defaults)
+
+            let summary = try await ExtractWithPresetIntent.execute(
+                fileURLs: [mkvURL],
+                presetName: "english subs",
+                outputDirectoryURL: outDir,
+                preferences: loadedPrefs,
+                toolDiscovery: tools
+            )
+            #expect(summary.totalFiles == 1)
+            #expect(summary.extractedFiles == 1)
+            #expect(summary.failedFiles == 0)
+            #expect(summary.dialogSummary.contains("Extracted 1 of 1 file"))
+            #expect(summary.dialogSummary.contains("English Subs"))
+            #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("Anime_01_track1.eng.srt").path))
+            #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("Anime_01_chapters.xml").path))
+
+            // Unknown preset throws ExtractWithPresetIntentError.presetNotFound.
+            await #expect(throws: ExtractWithPresetIntentError.presetNotFound("Missing")) {
+                _ = try await ExtractWithPresetIntent.execute(
+                    fileURLs: [mkvURL],
+                    presetName: "Missing",
+                    outputDirectoryURL: outDir,
+                    preferences: loadedPrefs,
+                    toolDiscovery: tools
+                )
+            }
+        }
+    }
 }

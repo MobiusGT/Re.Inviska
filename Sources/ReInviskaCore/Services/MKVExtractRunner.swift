@@ -66,6 +66,8 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
     public let deduplicatedFonts: [PlannedDeduplicatedFont]
     public let assSubtitleOutputs: [URL]
     public let extractedFontAttachments: [Int: URL]
+    /// Number of output units that collided with an existing file on disk or a prior reserved batch path.
+    public let collisionCount: Int
 
     /// Every file path `mkvextract` will write or touch, including implicit companion files (e.g., VobSub `.idx`).
     public var allOutputFiles: [URL] {
@@ -103,7 +105,8 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
         chapterConversion: PlannedChapterConversion? = nil,
         deduplicatedFonts: [PlannedDeduplicatedFont] = [],
         assSubtitleOutputs: [URL] = [],
-        extractedFontAttachments: [Int: URL] = [:]
+        extractedFontAttachments: [Int: URL] = [:],
+        collisionCount: Int = 0
     ) {
         self.arguments = arguments
         self.outputFiles = outputFiles
@@ -115,6 +118,7 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
         self.deduplicatedFonts = deduplicatedFonts
         self.assSubtitleOutputs = assSubtitleOutputs
         self.extractedFontAttachments = extractedFontAttachments
+        self.collisionCount = collisionCount
     }
 }
 
@@ -149,6 +153,57 @@ public struct MKVExtractRunner: Sendable {
     public static func resolvePlan(
         _ plan: ExtractionPlan,
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+    ) -> ResolvedExtractionCommand {
+        var reservedPaths: Set<String> = []
+        var nextAutoRenameCounter: [String: Int] = [:]
+        return resolvePlan(
+            plan,
+            fileExists: fileExists,
+            reservedPaths: &reservedPaths,
+            nextAutoRenameCounter: &nextAutoRenameCounter
+        )
+    }
+
+    /// Resolves a batch of extraction plans sequentially while sharing a single case-insensitive
+    /// `reservedPaths` table so concurrent workers targeting the same output directory can never
+    /// collide on or overwrite each other's outputs (including VobSub `.idx` companions and conversions).
+    public static func resolveBatchPlans(
+        _ plans: [ExtractionPlan],
+        fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+    ) -> [ResolvedExtractionCommand] {
+        var reservedPaths: Set<String> = []
+        var nextAutoRenameCounter: [String: Int] = [:]
+        return plans.map { plan in
+            resolvePlan(
+                plan,
+                fileExists: fileExists,
+                reservedPaths: &reservedPaths,
+                nextAutoRenameCounter: &nextAutoRenameCounter
+            )
+        }
+    }
+
+    /// Resolves one `ExtractionPlan` while checking and updating a caller-owned `reservedPaths` set
+    /// of case-insensitive output collision keys shared across a multi-file batch.
+    public static func resolvePlan(
+        _ plan: ExtractionPlan,
+        fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
+        reservedPaths: inout Set<String>
+    ) -> ResolvedExtractionCommand {
+        var nextAutoRenameCounter: [String: Int] = [:]
+        return resolvePlan(
+            plan,
+            fileExists: fileExists,
+            reservedPaths: &reservedPaths,
+            nextAutoRenameCounter: &nextAutoRenameCounter
+        )
+    }
+
+    private static func resolvePlan(
+        _ plan: ExtractionPlan,
+        fileExists: (URL) -> Bool,
+        reservedPaths: inout Set<String>,
+        nextAutoRenameCounter: inout [String: Int]
     ) -> ResolvedExtractionCommand {
         guard plan.sourceURL.isFileURL, plan.outputDirectory.isFileURL else {
             return ResolvedExtractionCommand(
@@ -192,7 +247,7 @@ public struct MKVExtractRunner: Sendable {
         var outputFiles: [URL] = []
         var companionOutputFiles: [URL] = []
         var skippedFiles: [URL] = []
-        var reservedPaths: Set<String> = []
+        var collisionCount = 0
         var needsFontsFolder = false
         var subtitleConversions: [PlannedSubtitleConversion] = []
         var chapterConversion: PlannedChapterConversion?
@@ -243,19 +298,41 @@ public struct MKVExtractRunner: Sendable {
             let anyReserved = initialKeys.contains { reservedPaths.contains($0) }
             let anyExistsOnDisk = initialUnit.contains { fileExists($0) }
 
+            if anyReserved || anyExistsOnDisk {
+                collisionCount += 1
+            }
+
             if behavior == .skip && (anyReserved || anyExistsOnDisk) {
                 skippedFiles.append(standardizedTarget)
                 return nil
             }
 
-            // Overwrite applies to existing files on disk, never to another output (or companion) in this invocation.
-            if anyReserved || behavior == .autoRename {
-                let uniquePrimary = FilenameFormatter.uniqueOutputURL(for: standardizedTarget) { candidatePrimary in
+            // Overwrite applies to existing files on disk, never to another output (or companion) in this batch.
+            if anyReserved || (behavior == .autoRename && anyExistsOnDisk) {
+                let targetKey = collisionKey(standardizedTarget.path)
+                let startCounter = max(nextAutoRenameCounter[targetKey] ?? 1, 1)
+                let directory = standardizedTarget.deletingLastPathComponent()
+                let ext = standardizedTarget.pathExtension
+                let stem = standardizedTarget.deletingPathExtension().lastPathComponent
+
+                var counter = startCounter
+                let uniquePrimary: URL
+                while true {
+                    let candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+                    let candidatePrimary = directory
+                        .appendingPathComponent(candidateName, isDirectory: false)
+                        .standardizedFileURL
                     let candidateUnit = [candidatePrimary]
                         + Self.companionURLs(for: candidatePrimary, companionExtensions: companionExtensions)
-                    return candidateUnit.contains { url in
+                    let taken = candidateUnit.contains { url in
                         reservedPaths.contains(collisionKey(url.path)) || fileExists(url)
                     }
+                    if !taken {
+                        uniquePrimary = candidatePrimary
+                        nextAutoRenameCounter[targetKey] = counter + 1
+                        break
+                    }
+                    counter += 1
                 }
                 let uniqueCompanions = Self.companionURLs(for: uniquePrimary, companionExtensions: companionExtensions)
                 let finalUnit = [uniquePrimary] + uniqueCompanions
@@ -520,7 +597,8 @@ public struct MKVExtractRunner: Sendable {
             chapterConversion: chapterConversion,
             deduplicatedFonts: deduplicatedFonts,
             assSubtitleOutputs: assSubtitleOutputs,
-            extractedFontAttachments: extractedFontAttachments
+            extractedFontAttachments: extractedFontAttachments,
+            collisionCount: collisionCount
         )
     }
 

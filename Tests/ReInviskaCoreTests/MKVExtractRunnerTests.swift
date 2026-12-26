@@ -1808,4 +1808,110 @@ struct ParallelMKVExtractRunnerTests {
             ) { _ in }
         }
     }
+
+    @Test("resolveBatchPlans prevents cross-file collisions across tracks, VobSub companions, and converted outputs")
+    func resolveBatchPlansCrossFileSafety() {
+        let vobsub = MKVTrack(
+            id: 2,
+            type: .subtitles,
+            typeIndex: 1,
+            codec: "VobSub",
+            codecID: "S_VOBSUB",
+            language: "eng",
+            isSelected: true
+        )
+        let assTrack = MKVTrack(
+            id: 3,
+            type: .subtitles,
+            typeIndex: 2,
+            codec: "SubStationAlpha",
+            codecID: "S_TEXT/ASS",
+            language: "eng",
+            isSelected: true
+        )
+
+        let outDir = URL(fileURLWithPath: "/Out", isDirectory: true)
+        let sourceA = URL(fileURLWithPath: "/DirA/Episode.mkv")
+        let sourceB = URL(fileURLWithPath: "/DirB/Episode.mkv")
+
+        // 1. Even under .overwrite, File B must auto-rename instead of clobbering File A in the same batch.
+        let overwritePrefs = ExtractionPreferences(
+            existingFileBehavior: .overwrite,
+            chapterExportFormat: .ffmetadata,
+            subtitleConversionFormat: .srt
+        )
+        let planA = ExtractionPlan(
+            sourceURL: sourceA,
+            outputDirectory: outDir,
+            selectedTracks: [vobsub, assTrack],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: true,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: overwritePrefs
+        )
+        let planB = ExtractionPlan(
+            sourceURL: sourceB,
+            outputDirectory: outDir,
+            selectedTracks: [vobsub, assTrack],
+            extractTimecodes: false,
+            extractCues: false,
+            extractChapters: true,
+            extractTags: false,
+            extractCuesheet: false,
+            selectedAttachments: [],
+            preferences: overwritePrefs
+        )
+
+        let resolvedOverwrite = MKVExtractRunner.resolveBatchPlans([planA, planB], fileExists: { _ in false })
+        #expect(resolvedOverwrite.count == 2)
+        #expect(resolvedOverwrite[0].collisionCount == 0)
+        #expect(resolvedOverwrite[1].collisionCount == 3)
+        #expect(resolvedOverwrite[0].outputFiles.map(\.lastPathComponent) == [
+            "Episode_track2.eng.sub",
+            "Episode_track3.eng.srt",
+            "Episode_chapters.ffmetadata"
+        ])
+        #expect(resolvedOverwrite[0].companionOutputFiles.map(\.lastPathComponent) == [
+            "Episode_track2.eng.idx"
+        ])
+        #expect(resolvedOverwrite[1].outputFiles.map(\.lastPathComponent) == [
+            "Episode_track2.eng (1).sub",
+            "Episode_track3.eng (1).srt",
+            "Episode_chapters (1).ffmetadata"
+        ])
+        #expect(resolvedOverwrite[1].companionOutputFiles.map(\.lastPathComponent) == [
+            "Episode_track2.eng (1).idx"
+        ])
+        #expect(resolvedOverwrite[1].subtitleConversions.first?.destinationURL.lastPathComponent == "Episode_track3.eng (1).srt")
+        #expect(resolvedOverwrite[1].chapterConversion?.destinationURL.lastPathComponent == "Episode_chapters (1).ffmetadata")
+
+        // Every primary and companion output path across the entire batch must be strictly unique.
+        let allPaths = (resolvedOverwrite[0].allOutputFiles + resolvedOverwrite[1].allOutputFiles).map(\.path)
+        #expect(Set(allPaths).count == allPaths.count)
+
+        // 2. Under .skip, File B skips all 3 colliding outputs and records 3 collisions.
+        let skipPrefs = ExtractionPreferences(
+            existingFileBehavior: .skip,
+            chapterExportFormat: .ffmetadata,
+            subtitleConversionFormat: .srt
+        )
+        let skipA = ExtractionPlan(
+            sourceURL: sourceA, outputDirectory: outDir, selectedTracks: [vobsub, assTrack],
+            extractTimecodes: false, extractCues: false, extractChapters: true,
+            extractTags: false, extractCuesheet: false, selectedAttachments: [], preferences: skipPrefs
+        )
+        let skipB = ExtractionPlan(
+            sourceURL: sourceB, outputDirectory: outDir, selectedTracks: [vobsub, assTrack],
+            extractTimecodes: false, extractCues: false, extractChapters: true,
+            extractTags: false, extractCuesheet: false, selectedAttachments: [], preferences: skipPrefs
+        )
+        let resolvedSkip = MKVExtractRunner.resolveBatchPlans([skipA, skipB], fileExists: { _ in false })
+        #expect(resolvedSkip[0].hasWork == true)
+        #expect(resolvedSkip[1].hasWork == false)
+        #expect(resolvedSkip[1].skippedFiles.count == 3)
+        #expect(resolvedSkip[1].collisionCount == 3)
+    }
 }

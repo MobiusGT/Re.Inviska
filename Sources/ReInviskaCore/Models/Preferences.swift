@@ -148,6 +148,24 @@ public enum ExistingFileBehavior: String, CaseIterable, Codable, Sendable, Ident
     }
 }
 
+/// Alias matching Wave 3 pre-flight terminology while preserving `ExistingFileBehavior` compatibility.
+public typealias FileCollisionPolicy = ExistingFileBehavior
+
+/// Extraction progress presentation style (v1.2.0 Wave 3).
+public enum ProgressBarStyle: String, CaseIterable, Codable, Sendable, Identifiable {
+    case modern
+    case classic
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .modern: "Modern"
+        case .classic: "Classic"
+        }
+    }
+}
+
 /// Track output naming scheme (v1.1.0+, custom template added in v1.2.0).
 public enum FilenameStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     /// `<baseName>_track<id>[_<trackName>][.<lang>][.forced].<ext>` (v1.0.0 parity; built-in read-only preset).
@@ -266,10 +284,33 @@ public enum UserDefaultsKey {
     public static let checkMissingASSFonts = "preferences.checkMissingASSFonts"
     public static let chapterExportFormat = "preferences.chapterExportFormat"
     public static let subtitleConversionFormat = "preferences.subtitleConversionFormat"
+
+    // v1.2.0 preferences (Wave 3A progress bar, SSD concurrency, relaunch & notifications)
+    public static let progressBarStyle = "preferences.progressBarStyle"
+    public static let modernProgressManualDismissOnly = "preferences.modernProgressManualDismissOnly"
+    public static let modernProgressDismissAfterDelay = "preferences.modernProgressDismissAfterDelay"
+    public static let modernProgressDismissDelaySeconds = "preferences.modernProgressDismissDelaySeconds"
+    public static let modernProgressDismissOnClickOutside = "preferences.modernProgressDismissOnClickOutside"
+    public static let modernProgressDismissOnAddFiles = "preferences.modernProgressDismissOnAddFiles"
+    public static let allowConcurrentSSDExtraction = "preferences.allowConcurrentSSDExtraction"
+    public static let restoreFileListAtRelaunch = "preferences.restoreFileListAtRelaunch"
+    public static let sendCompletionNotification = "preferences.sendCompletionNotification"
+
+    // v1.2.0 state (Wave 3A relaunch file-list persistence)
+    public static let persistedFileListPaths = "state.persistedFileListPaths"
 }
 
 public struct ExtractionPreferences: Equatable, Codable, Sendable {
     public static let defaultCustomFilenameTemplate = "{base}_track{id}_{lang}"
+    public static let modernProgressDismissDelayRange: ClosedRange<Int> = 2...30
+    public static let defaultModernProgressDismissDelaySeconds: Int = 10
+
+    public static func clampedDismissDelaySeconds(_ seconds: Int) -> Int {
+        min(
+            max(seconds, modernProgressDismissDelayRange.lowerBound),
+            modernProgressDismissDelayRange.upperBound
+        )
+    }
 
     public var autoExpandFiles: Bool
     public var rememberOutputDirectory: Bool
@@ -307,6 +348,24 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
     public var chapterExportFormat: ChapterExportFormat
     public var subtitleConversionFormat: SubtitleConversionFormat
 
+    // v1.2.0 Wave 3A progress bar, SSD concurrency, relaunch & completion notifications
+    public var progressBarStyle: ProgressBarStyle
+    public var modernProgressManualDismissOnly: Bool
+    public var modernProgressDismissAfterDelay: Bool
+    public var modernProgressDismissDelaySeconds: Int {
+        didSet {
+            let clamped = Self.clampedDismissDelaySeconds(modernProgressDismissDelaySeconds)
+            if modernProgressDismissDelaySeconds != clamped {
+                modernProgressDismissDelaySeconds = clamped
+            }
+        }
+    }
+    public var modernProgressDismissOnClickOutside: Bool
+    public var modernProgressDismissOnAddFiles: Bool
+    public var allowConcurrentSSDExtraction: Bool
+    public var restoreFileListAtRelaunch: Bool
+    public var sendCompletionNotification: Bool
+
     public init(
         autoExpandFiles: Bool = true,
         rememberOutputDirectory: Bool = true,
@@ -332,7 +391,16 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         deduplicateBatchFonts: Bool = false,
         checkMissingASSFonts: Bool = true,
         chapterExportFormat: ChapterExportFormat = .xml,
-        subtitleConversionFormat: SubtitleConversionFormat = .original
+        subtitleConversionFormat: SubtitleConversionFormat = .original,
+        progressBarStyle: ProgressBarStyle = .modern,
+        modernProgressManualDismissOnly: Bool = false,
+        modernProgressDismissAfterDelay: Bool = true,
+        modernProgressDismissDelaySeconds: Int = ExtractionPreferences.defaultModernProgressDismissDelaySeconds,
+        modernProgressDismissOnClickOutside: Bool = false,
+        modernProgressDismissOnAddFiles: Bool = true,
+        allowConcurrentSSDExtraction: Bool = true,
+        restoreFileListAtRelaunch: Bool = false,
+        sendCompletionNotification: Bool = false
     ) {
         self.autoExpandFiles = autoExpandFiles
         self.rememberOutputDirectory = rememberOutputDirectory
@@ -359,6 +427,51 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         self.checkMissingASSFonts = checkMissingASSFonts
         self.chapterExportFormat = chapterExportFormat
         self.subtitleConversionFormat = subtitleConversionFormat
+        self.progressBarStyle = progressBarStyle
+        self.modernProgressManualDismissOnly = modernProgressManualDismissOnly
+        self.modernProgressDismissAfterDelay = modernProgressDismissAfterDelay
+        self.modernProgressDismissDelaySeconds = Self.clampedDismissDelaySeconds(modernProgressDismissDelaySeconds)
+        self.modernProgressDismissOnClickOutside = modernProgressDismissOnClickOutside
+        self.modernProgressDismissOnAddFiles = modernProgressDismissOnAddFiles
+        self.allowConcurrentSSDExtraction = allowConcurrentSSDExtraction
+        self.restoreFileListAtRelaunch = restoreFileListAtRelaunch
+        self.sendCompletionNotification = sendCompletionNotification
+    }
+
+    // MARK: - Modern Progress Master-Switch Helpers
+
+    /// Sets the manual-dismiss master switch while preserving every saved auto-dismiss trigger checkbox.
+    public mutating func setModernProgressManualDismissOnly(_ enabled: Bool) {
+        modernProgressManualDismissOnly = enabled
+    }
+
+    /// Toggles the delay auto-dismiss trigger; turning it on automatically clears `modernProgressManualDismissOnly`.
+    public mutating func setModernProgressDismissAfterDelay(_ enabled: Bool) {
+        modernProgressDismissAfterDelay = enabled
+        if enabled {
+            modernProgressManualDismissOnly = false
+        }
+    }
+
+    /// Sets the delay auto-dismiss duration, clamped into `2...30` seconds.
+    public mutating func setModernProgressDismissDelaySeconds(_ seconds: Int) {
+        modernProgressDismissDelaySeconds = Self.clampedDismissDelaySeconds(seconds)
+    }
+
+    /// Toggles the click-outside auto-dismiss trigger; turning it on automatically clears `modernProgressManualDismissOnly`.
+    public mutating func setModernProgressDismissOnClickOutside(_ enabled: Bool) {
+        modernProgressDismissOnClickOutside = enabled
+        if enabled {
+            modernProgressManualDismissOnly = false
+        }
+    }
+
+    /// Toggles the add-files auto-dismiss trigger; turning it on automatically clears `modernProgressManualDismissOnly`.
+    public mutating func setModernProgressDismissOnAddFiles(_ enabled: Bool) {
+        modernProgressDismissOnAddFiles = enabled
+        if enabled {
+            modernProgressManualDismissOnly = false
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -387,6 +500,15 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         case checkMissingASSFonts
         case chapterExportFormat
         case subtitleConversionFormat
+        case progressBarStyle
+        case modernProgressManualDismissOnly
+        case modernProgressDismissAfterDelay
+        case modernProgressDismissDelaySeconds
+        case modernProgressDismissOnClickOutside
+        case modernProgressDismissOnAddFiles
+        case allowConcurrentSSDExtraction
+        case restoreFileListAtRelaunch
+        case sendCompletionNotification
     }
 
     /// Lenient decoding: a missing key (older payload) or an unknown enum raw value
@@ -425,7 +547,16 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
             deduplicateBatchFonts: value(.deduplicateBatchFonts, defaults.deduplicateBatchFonts),
             checkMissingASSFonts: value(.checkMissingASSFonts, defaults.checkMissingASSFonts),
             chapterExportFormat: value(.chapterExportFormat, defaults.chapterExportFormat),
-            subtitleConversionFormat: value(.subtitleConversionFormat, defaults.subtitleConversionFormat)
+            subtitleConversionFormat: value(.subtitleConversionFormat, defaults.subtitleConversionFormat),
+            progressBarStyle: value(.progressBarStyle, defaults.progressBarStyle),
+            modernProgressManualDismissOnly: value(.modernProgressManualDismissOnly, defaults.modernProgressManualDismissOnly),
+            modernProgressDismissAfterDelay: value(.modernProgressDismissAfterDelay, defaults.modernProgressDismissAfterDelay),
+            modernProgressDismissDelaySeconds: value(.modernProgressDismissDelaySeconds, defaults.modernProgressDismissDelaySeconds),
+            modernProgressDismissOnClickOutside: value(.modernProgressDismissOnClickOutside, defaults.modernProgressDismissOnClickOutside),
+            modernProgressDismissOnAddFiles: value(.modernProgressDismissOnAddFiles, defaults.modernProgressDismissOnAddFiles),
+            allowConcurrentSSDExtraction: value(.allowConcurrentSSDExtraction, defaults.allowConcurrentSSDExtraction),
+            restoreFileListAtRelaunch: value(.restoreFileListAtRelaunch, defaults.restoreFileListAtRelaunch),
+            sendCompletionNotification: value(.sendCompletionNotification, defaults.sendCompletionNotification)
         )
     }
 }
@@ -440,6 +571,14 @@ extension ExtractionPreferences {
 
         func bool(_ key: String, _ value: Bool) -> Bool {
             defaults.object(forKey: key) as? Bool ?? value
+        }
+
+        func integer(_ key: String, _ value: Int) -> Int {
+            guard let number = defaults.object(forKey: key) as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                return value
+            }
+            return number.intValue
         }
 
         func choice<T: RawRepresentable>(_ key: String, _ value: T) -> T where T.RawValue == String {
@@ -481,7 +620,16 @@ extension ExtractionPreferences {
             deduplicateBatchFonts: bool(UserDefaultsKey.deduplicateBatchFonts, fallback.deduplicateBatchFonts),
             checkMissingASSFonts: bool(UserDefaultsKey.checkMissingASSFonts, fallback.checkMissingASSFonts),
             chapterExportFormat: choice(UserDefaultsKey.chapterExportFormat, fallback.chapterExportFormat),
-            subtitleConversionFormat: choice(UserDefaultsKey.subtitleConversionFormat, fallback.subtitleConversionFormat)
+            subtitleConversionFormat: choice(UserDefaultsKey.subtitleConversionFormat, fallback.subtitleConversionFormat),
+            progressBarStyle: choice(UserDefaultsKey.progressBarStyle, fallback.progressBarStyle),
+            modernProgressManualDismissOnly: bool(UserDefaultsKey.modernProgressManualDismissOnly, fallback.modernProgressManualDismissOnly),
+            modernProgressDismissAfterDelay: bool(UserDefaultsKey.modernProgressDismissAfterDelay, fallback.modernProgressDismissAfterDelay),
+            modernProgressDismissDelaySeconds: integer(UserDefaultsKey.modernProgressDismissDelaySeconds, fallback.modernProgressDismissDelaySeconds),
+            modernProgressDismissOnClickOutside: bool(UserDefaultsKey.modernProgressDismissOnClickOutside, fallback.modernProgressDismissOnClickOutside),
+            modernProgressDismissOnAddFiles: bool(UserDefaultsKey.modernProgressDismissOnAddFiles, fallback.modernProgressDismissOnAddFiles),
+            allowConcurrentSSDExtraction: bool(UserDefaultsKey.allowConcurrentSSDExtraction, fallback.allowConcurrentSSDExtraction),
+            restoreFileListAtRelaunch: bool(UserDefaultsKey.restoreFileListAtRelaunch, fallback.restoreFileListAtRelaunch),
+            sendCompletionNotification: bool(UserDefaultsKey.sendCompletionNotification, fallback.sendCompletionNotification)
         )
     }
 
@@ -518,6 +666,15 @@ extension ExtractionPreferences {
         defaults.set(checkMissingASSFonts, forKey: UserDefaultsKey.checkMissingASSFonts)
         defaults.set(chapterExportFormat.rawValue, forKey: UserDefaultsKey.chapterExportFormat)
         defaults.set(subtitleConversionFormat.rawValue, forKey: UserDefaultsKey.subtitleConversionFormat)
+        defaults.set(progressBarStyle.rawValue, forKey: UserDefaultsKey.progressBarStyle)
+        defaults.set(modernProgressManualDismissOnly, forKey: UserDefaultsKey.modernProgressManualDismissOnly)
+        defaults.set(modernProgressDismissAfterDelay, forKey: UserDefaultsKey.modernProgressDismissAfterDelay)
+        defaults.set(Self.clampedDismissDelaySeconds(modernProgressDismissDelaySeconds), forKey: UserDefaultsKey.modernProgressDismissDelaySeconds)
+        defaults.set(modernProgressDismissOnClickOutside, forKey: UserDefaultsKey.modernProgressDismissOnClickOutside)
+        defaults.set(modernProgressDismissOnAddFiles, forKey: UserDefaultsKey.modernProgressDismissOnAddFiles)
+        defaults.set(allowConcurrentSSDExtraction, forKey: UserDefaultsKey.allowConcurrentSSDExtraction)
+        defaults.set(restoreFileListAtRelaunch, forKey: UserDefaultsKey.restoreFileListAtRelaunch)
+        defaults.set(sendCompletionNotification, forKey: UserDefaultsKey.sendCompletionNotification)
     }
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct ExtractionPlan: Equatable, Sendable {
     public let sourceURL: URL
@@ -155,4 +156,120 @@ public enum BatchRunState: Equatable, Sendable {
     case completedWithWarnings(Int)
     case failed(Int)
     case cancelled
+}
+
+/// Pre-flight summary of the pending extraction batch, including estimated output size,
+/// collision counts, and destination volume capacity checks (v1.2.0 Wave 3A).
+public struct ExtractionPreFlightSummary: Sendable, Equatable {
+    public let fileCount: Int
+    public let outputCount: Int
+    public let estimatedBytes: Int64
+    public let collisionCount: Int
+    public let collisionPolicy: FileCollisionPolicy
+    public let availableDiskBytes: Int64?
+
+    public init(
+        fileCount: Int = 0,
+        outputCount: Int = 0,
+        estimatedBytes: Int64 = 0,
+        collisionCount: Int = 0,
+        collisionPolicy: FileCollisionPolicy = .autoRename,
+        availableDiskBytes: Int64? = nil
+    ) {
+        self.fileCount = fileCount
+        self.outputCount = outputCount
+        self.estimatedBytes = max(estimatedBytes, 0)
+        self.collisionCount = max(collisionCount, 0)
+        self.collisionPolicy = collisionPolicy
+        self.availableDiskBytes = availableDiskBytes
+    }
+
+    public var hasInsufficientDiskSpace: Bool {
+        guard let availableDiskBytes else { return false }
+        return estimatedBytes > availableDiskBytes
+    }
+
+    public var formattedEstimatedBytes: String {
+        Self.formatByteCount(estimatedBytes)
+    }
+
+    public var formattedAvailableDiskBytes: String? {
+        availableDiskBytes.map(Self.formatByteCount)
+    }
+
+    /// Concise one-line pre-flight summary (e.g., `"38 files, 112 outputs, ~14.2 GB, 3 collisions -> Auto-rename"`).
+    public var formattedSummary: String {
+        guard fileCount > 0 else { return "" }
+        let fileLabel = fileCount == 1 ? "1 file" : "\(fileCount) files"
+        let outputLabel = outputCount == 1 ? "1 output" : "\(outputCount) outputs"
+        var parts = [fileLabel, outputLabel]
+        if estimatedBytes > 0 {
+            parts.append("~\(formattedEstimatedBytes)")
+        }
+        if collisionCount > 0 {
+            let collisionLabel = collisionCount == 1 ? "1 collision" : "\(collisionCount) collisions"
+            parts.append("\(collisionLabel) -> \(collisionPolicy.displayName)")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Estimates bytes to extract for a single `ExtractionPlan`: sums `tagNumberOfBytes` of selected
+    /// tracks plus selected attachment sizes when known, falling back to the source file's
+    /// `URLResourceValues.fileSize`, with a safe `1`-byte floor so weights never divide by zero.
+    public static func estimatedBytes(
+        for plan: ExtractionPlan,
+        sourceFileSize: (URL) -> Int64? = defaultSourceFileSize
+    ) -> Int64 {
+        var total: Int64 = 0
+        for track in plan.selectedTracks {
+            if let bytes = track.tagNumberOfBytes, bytes > 0 {
+                total = total.addingReportingOverflow(bytes).overflow ? Int64.max : total + bytes
+            }
+        }
+        for attachment in plan.selectedAttachments {
+            if let size = attachment.size, size > 0 {
+                total = total.addingReportingOverflow(size).overflow ? Int64.max : total + size
+            }
+        }
+        if total > 0 {
+            return total
+        }
+        if let fileBytes = sourceFileSize(plan.sourceURL), fileBytes > 0 {
+            return fileBytes
+        }
+        return 1
+    }
+
+    public static func defaultSourceFileSize(for url: URL) -> Int64? {
+        guard url.isFileURL else { return nil }
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize,
+              size > 0 else {
+            return nil
+        }
+        return Int64(size)
+    }
+
+    public static func formatByteCount(_ byteCount: Int64) -> String {
+        PreFlightByteFormatter.format(max(byteCount, 0))
+    }
+}
+
+private enum PreFlightByteFormatter {
+    // ByteCountFormatter is not Sendable in Foundation; all access is serialized via OSAllocatedUnfairLock.
+    private final class Box: @unchecked Sendable {
+        let formatter: ByteCountFormatter
+        init() {
+            let f = ByteCountFormatter()
+            f.countStyle = .file
+            f.isAdaptive = true
+            self.formatter = f
+        }
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: Box())
+
+    static func format(_ byteCount: Int64) -> String {
+        lock.withLock { $0.formatter.string(fromByteCount: byteCount) }
+    }
 }

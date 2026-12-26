@@ -38,11 +38,16 @@ public final class AppViewModel {
             if preferences.rememberOutputDirectory {
                 userDefaults.set(outputDirectoryPath, forKey: UserDefaultsKey.outputDirectoryPath)
             }
+            recomputePreFlightSummary()
         }
     }
 
-    public var extractTimecodes: Bool = false
-    public var extractCues: Bool = false
+    public var extractTimecodes: Bool = false {
+        didSet { recomputePreFlightSummary() }
+    }
+    public var extractCues: Bool = false {
+        didSet { recomputePreFlightSummary() }
+    }
 
     public var preferences: ExtractionPreferences {
         didSet {
@@ -52,8 +57,16 @@ public final class AppViewModel {
             } else {
                 userDefaults.set(outputDirectoryPath, forKey: UserDefaultsKey.outputDirectoryPath)
             }
+            if oldValue.restoreFileListAtRelaunch != preferences.restoreFileListAtRelaunch {
+                syncPersistedFileListPaths()
+            }
+            if preferences.modernProgressManualDismissOnly || !preferences.modernProgressDismissAfterDelay {
+                cancelModernAutoDismissTimer()
+            }
             if oldValue.detectTagsAndCuesheets != preferences.detectTagsAndCuesheets {
                 rebuildDerivedState(recomputeBatch: true)
+            } else if Self.affectsPreFlight(oldValue, preferences) {
+                recomputePreFlightSummary()
             }
             if !oldValue.detectTagsAndCuesheets && preferences.detectTagsAndCuesheets {
                 reprobeCuesheetsForLoadedFiles()
@@ -109,6 +122,26 @@ public final class AppViewModel {
     /// Per-file missing ASS font lists from the most recent batch extraction (keyed by source filename).
     public private(set) var missingFontsByFileName: [String: [String]] = [:]
 
+    // Wave 3A pre-flight summary, byte-weighted progress, ETA, concurrency & retry state
+    public private(set) var preFlightSummary: ExtractionPreFlightSummary = ExtractionPreFlightSummary()
+    public private(set) var estimatedTimeRemaining: TimeInterval?
+    public private(set) var activeExtractionConcurrency: Int = 1
+    public private(set) var activeExtractionFileNames: [String] = []
+    public private(set) var perFileProgress: [UUID: Double] = [:]
+    public private(set) var fileByteWeights: [UUID: Int64] = [:]
+    public private(set) var totalBatchBytes: Int64 = 0
+    public private(set) var completedFilesInBatch: Int = 0
+    /// Ordered file IDs that failed during the most recent extraction run (for one-click retry).
+    public private(set) var failedFileIDs: [UUID] = []
+
+    // Wave 3A Modern Progress Bar state machine
+    /// Progress style snapshotted at `beginExtraction()` so mid-run preference edits never collide.
+    public private(set) var activeProgressStyle: ProgressBarStyle = .modern
+    public private(set) var isModernProgressTrayVisible: Bool = false
+    public private(set) var isModernProgressHovered: Bool = false
+    /// `true` only when the completed modern extraction run had 0 failures and was not cancelled.
+    public private(set) var modernTrayEndedCleanly: Bool = false
+
     // UI presentation state
     public var selectedSettingsTab: SettingsTab = .commandLineTools
     public var jsonInspectorFile: MKVFile?
@@ -135,10 +168,25 @@ public final class AppViewModel {
     @ObservationIgnored private let discoveryService: ToolDiscoveryService
     @ObservationIgnored private let installerService: MKVToolNixInstallerService
     @ObservationIgnored private let appUpdateService: AppUpdateService
+    @ObservationIgnored private let volumeStorageService: VolumeStorageService
+    @ObservationIgnored private let completionNotificationService: any CompletionNotificationDelivering
+    @ObservationIgnored private let fontInstallerService: FontInstallerService
+    @ObservationIgnored private let dragExportService: TrackDragExportService
     @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private let sleepForDuration: @Sendable (TimeInterval) async throws -> Void
+    @ObservationIgnored private let isAppActive: @MainActor () -> Bool
+    @ObservationIgnored private let sourceFileSizeProvider: @Sendable (URL) -> Int64?
     @ObservationIgnored private var activeExtractionTask: Task<Void, Never>?
     @ObservationIgnored private var activeInstallTask: Task<Void, Never>?
     @ObservationIgnored private var activeAuxiliaryTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private let modernAutoDismissTaskBox = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    @ObservationIgnored private var modernAutoDismissToken: UUID?
+    @ObservationIgnored private var modernAutoDismissRemaining: TimeInterval?
+    @ObservationIgnored private var modernAutoDismissSegmentStart: Date?
+    @ObservationIgnored internal var activeExtractionRunID: UUID?
+    @ObservationIgnored private var activeWorkerIDs: [UUID] = []
+    @ObservationIgnored private var extractionStartDate: Date?
+    @ObservationIgnored private var smoothedETA: TimeInterval?
     @ObservationIgnored private var activeScanCount: Int = 0
     @ObservationIgnored private var isUpdatingExpansionOnly: Bool = false
     @ObservationIgnored internal var filesMutationCount: Int = 0
@@ -146,6 +194,8 @@ public final class AppViewModel {
     @ObservationIgnored private var didFinishInitialToolCheck: Bool = false
     /// `true` for the deterministic `--demo-mode` fixture (`DemoSnapshotData`); see `enterDemoSnapshotMode()`.
     @ObservationIgnored public private(set) var isDemoSnapshotMode: Bool = false
+
+    private static let etaSmoothingAlpha: Double = 0.3
 
     // MARK: - Init
 
@@ -157,7 +207,16 @@ public final class AppViewModel {
         discoveryService: ToolDiscoveryService = ToolDiscoveryService(),
         installerService: MKVToolNixInstallerService = MKVToolNixInstallerService(),
         appUpdateService: AppUpdateService = AppUpdateService(),
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        volumeStorageService: VolumeStorageService = VolumeStorageService(),
+        completionNotificationService: any CompletionNotificationDelivering = UserNotificationsCompletionService(),
+        fontInstallerService: FontInstallerService = FontInstallerService(),
+        dragExportService: TrackDragExportService = TrackDragExportService(),
+        sleepForDuration: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        },
+        isAppActive: @escaping @MainActor () -> Bool = { NSApp?.isActive ?? false },
+        sourceFileSizeProvider: @escaping @Sendable (URL) -> Int64? = ExtractionPreFlightSummary.defaultSourceFileSize(for:)
     ) {
         self.userDefaults = userDefaults
         self.menuState = menuState
@@ -166,10 +225,19 @@ public final class AppViewModel {
         self.discoveryService = discoveryService
         self.installerService = installerService
         self.appUpdateService = appUpdateService
+        self.volumeStorageService = volumeStorageService
+        self.completionNotificationService = completionNotificationService
+        self.fontInstallerService = fontInstallerService
+        self.dragExportService = dragExportService
         self.now = now
+        self.sleepForDuration = sleepForDuration
+        self.isAppActive = isAppActive
+        self.sourceFileSizeProvider = sourceFileSizeProvider
 
         let loadedPrefs = ExtractionPreferences.load(from: userDefaults)
         self.preferences = loadedPrefs
+        self.activeProgressStyle = loadedPrefs.progressBarStyle
+        self.preFlightSummary = ExtractionPreFlightSummary(collisionPolicy: loadedPrefs.existingFileBehavior)
         self.customToolsDirectoryPath = userDefaults.string(forKey: UserDefaultsKey.customToolsDirectoryPath) ?? ""
         if loadedPrefs.rememberOutputDirectory {
             self.outputDirectoryPath = userDefaults.string(forKey: UserDefaultsKey.outputDirectoryPath) ?? ""
@@ -182,11 +250,20 @@ public final class AppViewModel {
         syncMenuState()
     }
 
+    deinit {
+        modernAutoDismissTaskBox.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+    }
+
     // MARK: - Shutdown Cleanup
 
     /// Cancels all in-flight tasks, terminates active child processes, and detaches any mounted installer DMGs.
     /// Invoked from `NSApplicationDelegate.applicationWillTerminate(_:)`.
     public func shutdownForTermination() {
+        cancelModernAutoDismissTimer()
+
         activeExtractionTask?.cancel()
         activeExtractionTask = nil
 
@@ -223,6 +300,17 @@ public final class AppViewModel {
         !isExtracting && isToolsReady && hasAnyCheckedItem
     }
 
+    /// `true` when at least one failed file from the most recent extraction run is still loaded
+    /// with checked items and ready to retry.
+    public var canRetryFailed: Bool {
+        guard !isExtracting, isToolsReady, !failedFileIDs.isEmpty else { return false }
+        let failedSet = Set(failedFileIDs)
+        return files.contains { file in
+            failedSet.contains(file.id)
+                && file.hasAnySelection(detectTagsAndCuesheets: preferences.detectTagsAndCuesheets)
+        }
+    }
+
     /// Running Re:Inviska version (`CFBundleShortVersionString`, or the injected service version).
     public var currentAppVersion: String {
         appUpdateService.currentVersion
@@ -245,12 +333,21 @@ public final class AppViewModel {
         return true
     }
 
+    /// Byte-weighted batch progress across active and completed files (`0.0...1.0`).
     public var overallBatchProgress: Double {
         guard totalFilesInBatch > 0 else { return 0 }
         switch batchRunState {
         case .completed, .completedWithWarnings:
             return 1.0
         default:
+            if totalBatchBytes > 0, !fileByteWeights.isEmpty {
+                var weighted: Double = 0
+                for (fileID, weight) in fileByteWeights {
+                    let fraction = min(max(perFileProgress[fileID] ?? 0, 0), 1)
+                    weighted += Double(weight) * fraction
+                }
+                return min(max(weighted / Double(totalBatchBytes), 0), 1)
+            }
             let completed = Double(max(currentFileIndex - 1, 0))
             return min(max((completed + currentFileProgress) / Double(totalFilesInBatch), 0), 1)
         }
@@ -267,6 +364,10 @@ public final class AppViewModel {
         // discovering tools. Leave the queue intact for the replacement task.
         guard !Task.isCancelled else { return }
         didFinishInitialToolCheck = true
+
+        if isToolsReady {
+            await restorePersistedFilesIfEnabled()
+        }
 
         if !queuedOpenURLs.isEmpty {
             let urls = queuedOpenURLs
@@ -587,6 +688,15 @@ public final class AppViewModel {
         }
 
         if !addedFiles.isEmpty {
+            // Dismiss finished Modern Progress tray on adding new files when enabled and not manual-only.
+            if isModernProgressTrayVisible,
+               activeProgressStyle == .modern,
+               !isExtracting,
+               !preferences.modernProgressManualDismissOnly,
+               preferences.modernProgressDismissOnAddFiles {
+                dismissModernProgressTray()
+            }
+
             // Read the active preset on MainActor after inspection completes so edits/deletions
             // during inspection are respected without race conditions.
             if let autoApplyPreset = activeAutoApplySelectionPreset {
@@ -600,6 +710,7 @@ public final class AppViewModel {
                 selectedFileIDs.removeAll()
                 lastSelectedFileID = nil
                 hasCompletedExtraction = false
+                failedFileIDs.removeAll()
                 files = replacement
             } else {
                 var currentPaths = Set(files.map(\.canonicalPath))
@@ -775,7 +886,37 @@ public final class AppViewModel {
         selectedFileIDs.removeAll()
         lastSelectedFileID = nil
         hasCompletedExtraction = false
+        failedFileIDs.removeAll()
         files = []
+    }
+
+    /// Re-inspects previously persisted file paths on relaunch when `restoreFileListAtRelaunch` is on,
+    /// filtering out missing or unreadable paths cleanly before calling `addURLs`.
+    public func restorePersistedFilesIfEnabled() async {
+        guard preferences.restoreFileListAtRelaunch, !isDemoSnapshotMode else { return }
+        let storedPaths = userDefaults.stringArray(forKey: UserDefaultsKey.persistedFileListPaths) ?? []
+        guard !storedPaths.isEmpty else { return }
+
+        let fm = FileManager.default
+        let validURLs: [URL] = storedPaths.compactMap { rawPath in
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return nil }
+            let url = URL(fileURLWithPath: trimmed, isDirectory: false).standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir),
+                  !isDir.boolValue,
+                  fm.isReadableFile(atPath: url.path) else {
+                return nil
+            }
+            return url
+        }
+
+        guard !validURLs.isEmpty else {
+            userDefaults.removeObject(forKey: UserDefaultsKey.persistedFileListPaths)
+            return
+        }
+
+        await addURLs(validURLs)
     }
 
     public func expandAll() {
@@ -1214,132 +1355,291 @@ public final class AppViewModel {
     }
 
     public func beginExtraction() {
-        guard canBeginExtraction, let mkvextractURL = toolDiscovery.mkvextractURL else { return }
+        guard canBeginExtraction else { return }
+        startExtraction(for: files)
+    }
 
-        let plans = buildExtractionPlans()
-        guard !plans.isEmpty else { return }
+    /// Re-runs extraction only for files that failed in the most recent batch run,
+    /// preserving each file's exact track, attachment, chapter, and tag selection state.
+    public func retryFailedExtractions() {
+        guard canRetryFailed else { return }
+        let failedSet = Set(failedFileIDs)
+        let retryTargets = files.filter { failedSet.contains($0.id) }
+        guard !retryTargets.isEmpty else { return }
+        startExtraction(for: retryTargets)
+    }
+
+    private func startExtraction(for targetFiles: [MKVFile]) {
+        guard !isExtracting, let mkvextractURL = toolDiscovery.mkvextractURL else { return }
+
+        let customOutputURL = customOutputDirectoryURL
+        let sizeProvider = sourceFileSizeProvider
+        let jobSpecs: [(fileID: UUID, plan: ExtractionPlan, weightBytes: Int64)] = targetFiles.compactMap { file in
+            guard let plan = makeExtractionPlan(for: file, customOutputURL: customOutputURL) else {
+                return nil
+            }
+            let weight = ExtractionPreFlightSummary.estimatedBytes(for: plan, sourceFileSize: sizeProvider)
+            return (fileID: file.id, plan: plan, weightBytes: weight)
+        }
+        guard !jobSpecs.isEmpty else { return }
+
+        // Snapshot progress presentation style so mid-run preference edits never collide.
+        let runStyle = preferences.progressBarStyle
+        activeProgressStyle = runStyle
+        cancelModernAutoDismissTimer()
 
         batchRunState = .running
         hasCompletedExtraction = false
-        isShowingProgressSheet = true
-        totalFilesInBatch = plans.count
-        currentFileIndex = 0
+        failedFileIDs = []
+        modernTrayEndedCleanly = false
+        estimatedTimeRemaining = nil
+        smoothedETA = nil
+        extractionStartDate = now()
+
+        switch runStyle {
+        case .classic:
+            isShowingProgressSheet = true
+            isModernProgressTrayVisible = false
+        case .modern:
+            isShowingProgressSheet = false
+            isModernProgressTrayVisible = true
+        }
+
+        totalFilesInBatch = jobSpecs.count
+        completedFilesInBatch = 0
+        currentFileIndex = 1
         currentFileProgress = 0
-        currentFileName = plans.first?.sourceURL.lastPathComponent ?? ""
-        lastOutputDirectories = Array(Set(plans.map(\.outputDirectory)))
+        currentFileName = jobSpecs.first?.plan.sourceURL.lastPathComponent ?? ""
+        activeExtractionFileNames = []
+        activeWorkerIDs = []
+        fileByteWeights = Dictionary(uniqueKeysWithValues: jobSpecs.map { ($0.fileID, $0.weightBytes) })
+        perFileProgress = Dictionary(uniqueKeysWithValues: jobSpecs.map { ($0.fileID, 0.0) })
+        totalBatchBytes = jobSpecs.reduce(Int64(0)) { acc, spec in
+            acc.addingReportingOverflow(spec.weightBytes).overflow ? Int64.max : acc + spec.weightBytes
+        }
+
+        lastOutputDirectories = Array(Set(jobSpecs.map { $0.plan.outputDirectory }))
         lastExecutedCommand = nil
         lastBatchPostProcessingSummary = ExtractionPostProcessingSummary()
         missingFontsByFileName = [:]
+
+        let recommendedConcurrency = volumeStorageService.recommendedConcurrency(
+            forSourceURLs: jobSpecs.map(\.plan.sourceURL),
+            destinationURLs: jobSpecs.map(\.plan.outputDirectory),
+            allowConcurrentSSD: preferences.allowConcurrentSSDExtraction
+        )
+        let effectiveConcurrency = min(max(recommendedConcurrency, 1), jobSpecs.count)
+        activeExtractionConcurrency = effectiveConcurrency
+
+        let runID = UUID()
+        activeExtractionRunID = runID
 
         let batchFontDeduplicator: FontDeduplicator? = preferences.deduplicateBatchFonts
             ? FontDeduplicator()
             : nil
 
-        appendLog(.info, "Starting batch extraction for \(plans.count) file(s)…")
+        if effectiveConcurrency > 1 {
+            appendLog(
+                .info,
+                "Starting batch extraction for \(jobSpecs.count) file(s) (\(effectiveConcurrency) concurrent SSD workers)…"
+            )
+        } else {
+            appendLog(.info, "Starting batch extraction for \(jobSpecs.count) file(s)…")
+        }
+
+        struct WorkerCompletion: Sendable {
+            let fileID: UUID
+            let sourceName: String
+            let coalescer: ExtractionMessageCoalescer
+            let result: Result<ExtractionFileResult, Error>
+            let skippedAllOutputs: Bool
+        }
+
+        let extractorRef = extractor
 
         activeExtractionTask = Task { [weak self] in
             guard let model = self else { return }
+
+            // Pre-resolve every plan sequentially off MainActor with a shared reservedPaths set
+            // so concurrent workers targeting the same output folder can never collide or overwrite.
+            let plansOnly = jobSpecs.map(\.plan)
+            let resolvedCommands = await Task.detached(priority: .userInitiated) {
+                MKVExtractRunner.resolveBatchPlans(plansOnly)
+            }.value
+
             var warningFileCount = 0
             var failedFileCount = 0
-            var wasCancelled = false
+            var failedIDSet: Set<UUID> = []
+            var wasCancelled = Task.isCancelled
             var totalDeduplicatedFonts = 0
             var totalConvertedOutputs = 0
             var missingFontsByKey: [String: String] = [:]
             var perFileMissingFonts: [String: [String]] = [:]
 
-            for (index, plan) in plans.enumerated() {
-                if Task.isCancelled {
-                    wasCancelled = true
-                    break
-                }
+            if !wasCancelled {
+                let preparedJobs = Array(zip(jobSpecs, resolvedCommands))
+                var activeNamesByID: [UUID: String] = [:]
 
-                let fileIndex = index + 1
-                let sourceName = plan.sourceURL.lastPathComponent
-                model.currentFileIndex = fileIndex
-                model.currentFileName = sourceName
-                model.currentFileProgress = 0
-
-                // Resolve once off MainActor to prevent main-thread stat() I/O and double-resolve TOCTOU.
-                let resolved = await Task.detached(priority: .userInitiated) {
-                    MKVExtractRunner.resolvePlan(plan)
-                }.value
-
-                if Task.isCancelled {
-                    wasCancelled = true
-                    break
-                }
-
-                if resolved.hasWork {
-                    let command = MKVExtractRunner.shellEscapedCommand(
-                        executablePath: mkvextractURL.path,
-                        arguments: resolved.arguments
-                    )
-                    model.lastExecutedCommand = command
-                    model.appendLog(.command, command)
-                } else {
-                    model.appendLog(.info, "All selected outputs already exist for \(sourceName); skipping.")
-                }
-
-                let coalescer = ExtractionMessageCoalescer(
-                    expectedFileIndex: fileIndex,
-                    fileName: sourceName
-                )
-
-                do {
-                    let fileResult = try await model.extractor.extractDetailed(
-                        plan: plan,
-                        resolved: resolved,
-                        mkvextractURL: mkvextractURL,
-                        fontDeduplicator: batchFontDeduplicator
-                    ) { [weak model] message in
-                        coalescer.enqueue(message, target: model)
+                @MainActor
+                func refreshActiveWorkerLabels() {
+                    let orderedNames = model.activeWorkerIDs.compactMap { activeNamesByID[$0] }
+                    model.activeExtractionFileNames = orderedNames
+                    if orderedNames.count == 1, let single = orderedNames.first {
+                        model.currentFileName = single
+                    } else if orderedNames.count > 1 {
+                        model.currentFileName = orderedNames.joined(separator: " & ")
                     }
+                    model.currentFileIndex = min(
+                        max(model.completedFilesInBatch + (orderedNames.isEmpty ? 0 : 1), 1),
+                        model.totalFilesInBatch
+                    )
+                }
 
-                    coalescer.flushNow(to: model)
+                await withTaskGroup(of: WorkerCompletion.self) { group in
+                    var nextIndex = 0
 
-                    totalDeduplicatedFonts += fileResult.deduplicatedFontsCount
-                    totalConvertedOutputs += fileResult.convertedOutputsCount
-                    if !fileResult.missingFonts.isEmpty {
-                        perFileMissingFonts[sourceName] = fileResult.missingFonts
-                        for font in fileResult.missingFonts {
-                            let key = ASSFontAnalyzer.normalizeFontKey(font)
-                            if !key.isEmpty, missingFontsByKey[key] == nil {
-                                missingFontsByKey[key] = font
+                    @MainActor
+                    func launchNext() {
+                        guard nextIndex < preparedJobs.count, !wasCancelled, !Task.isCancelled else { return }
+                        let (spec, resolved) = preparedJobs[nextIndex]
+                        nextIndex += 1
+
+                        let sourceName = spec.plan.sourceURL.lastPathComponent
+                        model.activeWorkerIDs.append(spec.fileID)
+                        activeNamesByID[spec.fileID] = sourceName
+                        model.perFileProgress[spec.fileID] = 0
+                        refreshActiveWorkerLabels()
+
+                        if resolved.hasWork {
+                            let command = MKVExtractRunner.shellEscapedCommand(
+                                executablePath: mkvextractURL.path,
+                                arguments: resolved.arguments
+                            )
+                            model.lastExecutedCommand = command
+                            model.appendLog(.command, command)
+                        } else {
+                            model.appendLog(.info, "All selected outputs already exist for \(sourceName); skipping.")
+                        }
+
+                        let coalescer = ExtractionMessageCoalescer(
+                            runID: runID,
+                            fileID: spec.fileID,
+                            fileName: sourceName
+                        )
+                        let plan = spec.plan
+                        let skippedAll = !resolved.hasWork
+                        let onMessage: @Sendable (MKVExtractGUIMessage) -> Void = { [weak model] message in
+                            coalescer.enqueue(message, target: model)
+                        }
+
+                        group.addTask {
+                            do {
+                                let fileResult = try await extractorRef.extractDetailed(
+                                    plan: plan,
+                                    resolved: resolved,
+                                    mkvextractURL: mkvextractURL,
+                                    fontDeduplicator: batchFontDeduplicator,
+                                    onMessage: onMessage
+                                )
+                                return WorkerCompletion(
+                                    fileID: spec.fileID,
+                                    sourceName: sourceName,
+                                    coalescer: coalescer,
+                                    result: .success(fileResult),
+                                    skippedAllOutputs: skippedAll
+                                )
+                            } catch {
+                                return WorkerCompletion(
+                                    fileID: spec.fileID,
+                                    sourceName: sourceName,
+                                    coalescer: coalescer,
+                                    result: .failure(error),
+                                    skippedAllOutputs: skippedAll
+                                )
                             }
                         }
                     }
 
-                    switch fileResult.outcome {
-                    case .succeeded:
-                        model.currentFileProgress = 1.0
-                        model.appendLog(.info, "Finished \(sourceName) successfully.")
-                    case .succeededWithWarnings(let warnings):
-                        model.currentFileProgress = 1.0
-                        warningFileCount += 1
-                        model.appendLog(
-                            .warning,
-                            "Finished \(sourceName) with \(max(warnings.count, 1)) warning(s)."
-                        )
-                    case .failed(let exitCode, let errors):
-                        failedFileCount += 1
-                        let detail = errors.isEmpty ? "exit code \(exitCode)" : errors.joined(separator: "; ")
-                        model.appendLog(.error, "Failed \(sourceName): \(detail)")
-                    case .cancelled:
-                        wasCancelled = true
-                        model.appendLog(.warning, "Cancelled while processing \(sourceName).")
+                    for _ in 0..<effectiveConcurrency {
+                        launchNext()
                     }
-                } catch {
-                    coalescer.flushNow(to: model)
-                    if Task.isCancelled {
-                        wasCancelled = true
-                        model.appendLog(.warning, "Cancelled extraction.")
-                    } else {
-                        failedFileCount += 1
-                        model.appendLog(.error, "Error extracting \(sourceName): \(error.localizedDescription)")
+
+                    while let completion = await group.next() {
+                        completion.coalescer.flushNow(to: model)
+                        model.activeWorkerIDs.removeAll { $0 == completion.fileID }
+                        activeNamesByID.removeValue(forKey: completion.fileID)
+
+                        switch completion.result {
+                        case .success(let fileResult):
+                            totalDeduplicatedFonts += fileResult.deduplicatedFontsCount
+                            totalConvertedOutputs += fileResult.convertedOutputsCount
+                            if !fileResult.missingFonts.isEmpty {
+                                perFileMissingFonts[completion.sourceName] = fileResult.missingFonts
+                                for font in fileResult.missingFonts {
+                                    let key = ASSFontAnalyzer.normalizeFontKey(font)
+                                    if !key.isEmpty, missingFontsByKey[key] == nil {
+                                        missingFontsByKey[key] = font
+                                    }
+                                }
+                            }
+
+                            switch fileResult.outcome {
+                            case .succeeded:
+                                model.perFileProgress[completion.fileID] = 1.0
+                                model.completedFilesInBatch += 1
+                                model.appendLog(.info, "Finished \(completion.sourceName) successfully.")
+                            case .succeededWithWarnings(let warnings):
+                                model.perFileProgress[completion.fileID] = 1.0
+                                model.completedFilesInBatch += 1
+                                warningFileCount += 1
+                                model.appendLog(
+                                    .warning,
+                                    "Finished \(completion.sourceName) with \(max(warnings.count, 1)) warning(s)."
+                                )
+                            case .failed(let exitCode, let errors):
+                                model.perFileProgress[completion.fileID] = 1.0
+                                model.completedFilesInBatch += 1
+                                failedFileCount += 1
+                                failedIDSet.insert(completion.fileID)
+                                let detail = errors.isEmpty ? "exit code \(exitCode)" : errors.joined(separator: "; ")
+                                model.appendLog(.error, "Failed \(completion.sourceName): \(detail)")
+                            case .cancelled:
+                                wasCancelled = true
+                                model.appendLog(.warning, "Cancelled while processing \(completion.sourceName).")
+                                group.cancelAll()
+                            }
+
+                        case .failure(let error):
+                            if Task.isCancelled {
+                                wasCancelled = true
+                                model.appendLog(.warning, "Cancelled extraction.")
+                                group.cancelAll()
+                            } else {
+                                model.perFileProgress[completion.fileID] = 1.0
+                                model.completedFilesInBatch += 1
+                                failedFileCount += 1
+                                failedIDSet.insert(completion.fileID)
+                                model.appendLog(.error, "Error extracting \(completion.sourceName): \(error.localizedDescription)")
+                            }
+                        }
+
+                        if model.activeWorkerIDs.isEmpty {
+                            model.currentFileProgress = wasCancelled ? model.currentFileProgress : 1.0
+                        } else {
+                            let activeSum = model.activeWorkerIDs.reduce(0.0) { $0 + (model.perFileProgress[$1] ?? 0) }
+                            model.currentFileProgress = activeSum / Double(model.activeWorkerIDs.count)
+                        }
+                        refreshActiveWorkerLabels()
+                        model.recomputeEstimatedTimeRemaining()
+
+                        if Task.isCancelled {
+                            wasCancelled = true
+                            group.cancelAll()
+                        } else if !wasCancelled {
+                            launchNext()
+                        }
                     }
                 }
-
-                if wasCancelled { break }
             }
 
             let sortedMissingFonts = missingFontsByKey.values.sorted { lhs, rhs in
@@ -1359,6 +1659,13 @@ public final class AppViewModel {
                 )
             }
 
+            model.failedFileIDs = jobSpecs.map(\.fileID).filter { failedIDSet.contains($0) }
+            model.activeWorkerIDs.removeAll()
+            model.activeExtractionFileNames.removeAll()
+            model.estimatedTimeRemaining = nil
+            model.smoothedETA = nil
+            model.extractionStartDate = nil
+
             if wasCancelled {
                 model.batchRunState = .cancelled
             } else if failedFileCount > 0 {
@@ -1370,10 +1677,35 @@ public final class AppViewModel {
                 model.batchRunState = .completed
                 model.hasCompletedExtraction = true
             }
+
+            if model.activeProgressStyle == .modern && model.isModernProgressTrayVisible {
+                let endedCleanly = !wasCancelled && failedFileCount == 0
+                model.modernTrayEndedCleanly = endedCleanly
+                if endedCleanly {
+                    model.armModernAutoDismissIfConfigured()
+                }
+            }
+
             if !wasCancelled {
                 Self.requestDockAttentionIfInactive()
+                let summary = ExtractionCompletionSummary(
+                    totalFiles: jobSpecs.count,
+                    failedFiles: failedFileCount,
+                    warningFiles: warningFileCount,
+                    wasCancelled: false
+                )
+                let prefsSnapshot = model.preferences
+                let activeNow = model.isAppActive()
+                await model.completionNotificationService.deliverCompletionNotification(
+                    summary: summary,
+                    preferences: prefsSnapshot,
+                    isAppActive: activeNow
+                )
             }
+
+            model.activeExtractionRunID = nil
             model.activeExtractionTask = nil
+            model.recomputePreFlightSummary()
         }
     }
 
@@ -1391,6 +1723,286 @@ public final class AppViewModel {
         guard !isExtracting else { return }
         isShowingProgressSheet = false
         batchRunState = .idle
+    }
+
+    // MARK: - Modern Progress State Machine (Wave 3A)
+
+    /// Cancels any active auto-dismiss timer task and hides the Modern Progress tray cleanly.
+    public func dismissModernProgressTray() {
+        cancelModernAutoDismissTimer()
+        guard !isExtracting else { return }
+        isModernProgressTrayVisible = false
+        isModernProgressHovered = false
+        modernTrayEndedCleanly = false
+        batchRunState = .idle
+    }
+
+    /// Pauses the remaining auto-dismiss delay timer while `hovered == true` and resumes the
+    /// remaining duration when `hovered == false`.
+    public func setModernProgressHovered(_ hovered: Bool) {
+        guard isModernProgressHovered != hovered else { return }
+        isModernProgressHovered = hovered
+
+        guard isModernProgressTrayVisible,
+              activeProgressStyle == .modern,
+              !isExtracting,
+              modernTrayEndedCleanly,
+              !preferences.modernProgressManualDismissOnly,
+              preferences.modernProgressDismissAfterDelay else {
+            return
+        }
+
+        if hovered {
+            guard let remaining = modernAutoDismissRemaining else { return }
+            if let segmentStart = modernAutoDismissSegmentStart {
+                let elapsed = max(0, now().timeIntervalSince(segmentStart))
+                modernAutoDismissRemaining = max(0, remaining - elapsed)
+            }
+            modernAutoDismissSegmentStart = nil
+            modernAutoDismissToken = nil
+            cancelModernAutoDismissTaskOnly()
+        } else {
+            guard let remaining = modernAutoDismissRemaining else { return }
+            scheduleModernAutoDismissTimer(for: remaining)
+        }
+    }
+
+    /// Dismisses the finished Modern Progress tray on outside click when enabled, not manual-only,
+    /// not extracting, and the run ended cleanly (0 failures, not cancelled).
+    public func handleClickOutsideModernProgressTray() {
+        guard isModernProgressTrayVisible,
+              activeProgressStyle == .modern,
+              !isExtracting,
+              modernTrayEndedCleanly,
+              !preferences.modernProgressManualDismissOnly,
+              preferences.modernProgressDismissOnClickOutside else {
+            return
+        }
+        dismissModernProgressTray()
+    }
+
+    /// Master-switch helper: sets `modernProgressManualDismissOnly` while preserving saved trigger checkboxes.
+    public func setModernProgressManualDismissOnly(_ enabled: Bool) {
+        var updated = preferences
+        updated.setModernProgressManualDismissOnly(enabled)
+        preferences = updated
+    }
+
+    /// Trigger helper: toggles delay auto-dismiss and clears `modernProgressManualDismissOnly` when enabled.
+    public func setModernProgressDismissAfterDelay(_ enabled: Bool) {
+        var updated = preferences
+        updated.setModernProgressDismissAfterDelay(enabled)
+        preferences = updated
+    }
+
+    /// Trigger helper: updates the delay duration clamped into `2...30` seconds.
+    public func setModernProgressDismissDelaySeconds(_ seconds: Int) {
+        var updated = preferences
+        updated.setModernProgressDismissDelaySeconds(seconds)
+        preferences = updated
+    }
+
+    /// Trigger helper: toggles click-outside auto-dismiss and clears `modernProgressManualDismissOnly` when enabled.
+    public func setModernProgressDismissOnClickOutside(_ enabled: Bool) {
+        var updated = preferences
+        updated.setModernProgressDismissOnClickOutside(enabled)
+        preferences = updated
+    }
+
+    /// Trigger helper: toggles add-files auto-dismiss and clears `modernProgressManualDismissOnly` when enabled.
+    public func setModernProgressDismissOnAddFiles(_ enabled: Bool) {
+        var updated = preferences
+        updated.setModernProgressDismissOnAddFiles(enabled)
+        preferences = updated
+    }
+
+    private func armModernAutoDismissIfConfigured() {
+        guard isModernProgressTrayVisible,
+              activeProgressStyle == .modern,
+              !isExtracting,
+              modernTrayEndedCleanly,
+              !preferences.modernProgressManualDismissOnly,
+              preferences.modernProgressDismissAfterDelay else {
+            cancelModernAutoDismissTimer()
+            return
+        }
+
+        let delay = TimeInterval(
+            ExtractionPreferences.clampedDismissDelaySeconds(preferences.modernProgressDismissDelaySeconds)
+        )
+        modernAutoDismissRemaining = delay
+        if isModernProgressHovered {
+            modernAutoDismissSegmentStart = nil
+            modernAutoDismissToken = nil
+            cancelModernAutoDismissTaskOnly()
+        } else {
+            scheduleModernAutoDismissTimer(for: delay)
+        }
+    }
+
+    private func scheduleModernAutoDismissTimer(for duration: TimeInterval) {
+        cancelModernAutoDismissTaskOnly()
+        if duration <= 0 {
+            dismissModernProgressTray()
+            return
+        }
+
+        let token = UUID()
+        modernAutoDismissToken = token
+        modernAutoDismissRemaining = duration
+        modernAutoDismissSegmentStart = now()
+
+        let sleep = sleepForDuration
+        let task = Task { [weak self] in
+            do {
+                try await sleep(duration)
+            } catch {
+                return
+            }
+            guard let model = self,
+                  !Task.isCancelled,
+                  model.modernAutoDismissToken == token,
+                  model.isModernProgressTrayVisible,
+                  model.activeProgressStyle == .modern,
+                  !model.isExtracting,
+                  model.modernTrayEndedCleanly,
+                  !model.isModernProgressHovered,
+                  !model.preferences.modernProgressManualDismissOnly,
+                  model.preferences.modernProgressDismissAfterDelay else {
+                return
+            }
+            model.dismissModernProgressTray()
+        }
+        modernAutoDismissTaskBox.withLock { $0 = task }
+    }
+
+    private func cancelModernAutoDismissTaskOnly() {
+        modernAutoDismissTaskBox.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+    }
+
+    private func cancelModernAutoDismissTimer() {
+        modernAutoDismissToken = nil
+        modernAutoDismissRemaining = nil
+        modernAutoDismissSegmentStart = nil
+        cancelModernAutoDismissTaskOnly()
+    }
+
+    // MARK: - Byte-Weighted Progress & ETA Helpers
+
+    internal func updateWorkerProgress(fileID: UUID, fraction: Double) {
+        guard isExtracting, fileByteWeights[fileID] != nil else { return }
+        let clamped = min(max(fraction, 0), 1)
+        perFileProgress[fileID] = clamped
+        if activeWorkerIDs.isEmpty {
+            currentFileProgress = clamped
+        } else {
+            let activeSum = activeWorkerIDs.reduce(0.0) { $0 + (perFileProgress[$1] ?? 0) }
+            currentFileProgress = activeSum / Double(activeWorkerIDs.count)
+        }
+        recomputeEstimatedTimeRemaining()
+    }
+
+    internal func recomputeEstimatedTimeRemaining() {
+        guard isExtracting, let startDate = extractionStartDate else {
+            estimatedTimeRemaining = nil
+            smoothedETA = nil
+            return
+        }
+        let progress = overallBatchProgress
+        let elapsed = now().timeIntervalSince(startDate)
+        guard elapsed >= 1.0, progress > 0, progress < 1.0 else {
+            estimatedTimeRemaining = nil
+            return
+        }
+        let rawRemaining = elapsed * ((1.0 - progress) / progress)
+        let updated: TimeInterval
+        if let previous = smoothedETA {
+            updated = Self.etaSmoothingAlpha * rawRemaining + (1.0 - Self.etaSmoothingAlpha) * previous
+        } else {
+            updated = rawRemaining
+        }
+        smoothedETA = updated
+        estimatedTimeRemaining = max(updated, 0)
+    }
+
+    /// Test-friendly helper to configure active byte weights and start time for deterministic ETA/progress checks.
+    internal func configureProgressSessionForTesting(
+        weights: [UUID: Int64],
+        startedAt: Date
+    ) {
+        batchRunState = .running
+        totalFilesInBatch = weights.count
+        fileByteWeights = weights
+        perFileProgress = Dictionary(uniqueKeysWithValues: weights.keys.map { ($0, 0.0) })
+        totalBatchBytes = weights.values.reduce(0, +)
+        activeWorkerIDs = Array(weights.keys)
+        extractionStartDate = startedAt
+        smoothedETA = nil
+        estimatedTimeRemaining = nil
+    }
+
+    // MARK: - Log Export & Native Service Facades
+
+    /// Formats the extraction log as UTF-8 plain text with a timestamped header.
+    public func formattedExtractionLogText() -> String {
+        let exportedAt = now().formatted(.iso8601)
+        var lines: [String] = [
+            "\(AppConstants.appDisplayName) Extraction Log",
+            "Exported: \(exportedAt)",
+            "Entries: \(logs.count)",
+            String(repeating: "-", count: 60)
+        ]
+        lines.reserveCapacity(logs.count + 4)
+        for entry in logs {
+            let tag: String = switch entry.level {
+            case .command: "[CMD]"
+            case .info: "[INFO]"
+            case .warning: "[WARN]"
+            case .error: "[ERR]"
+            }
+            lines.append("\(entry.timestamp.formatted(.iso8601)) \(tag) \(entry.message)")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Writes `formattedExtractionLogText()` to `url` as UTF-8 plain text using an atomic write.
+    public func saveExtractionLog(to url: URL) throws {
+        guard url.isFileURL else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let text = formattedExtractionLogText()
+        try Data(text.utf8).write(to: url, options: [.atomic])
+    }
+
+    /// Installs extracted font files into the configured user Fonts directory via `FontInstallerService`.
+    public func installExtractedFonts(from urls: [URL]) async throws -> FontInstallSummary {
+        try await fontInstallerService.installFonts(
+            from: urls,
+            collisionBehavior: preferences.existingFileBehavior
+        )
+    }
+
+    /// Extracts a single track, attachment, chapters, or tags item into a private temporary directory
+    /// for drag-to-Finder export.
+    public func exportItemForDrag(
+        _ item: DragExportItem,
+        from fileID: UUID
+    ) async throws -> TrackDragExportResult {
+        guard let mkvextractURL = toolDiscovery.mkvextractURL else {
+            throw TrackDragExportError.invalidItem("mkvextract is not installed.")
+        }
+        guard let file = files.first(where: { $0.id == fileID }) else {
+            throw TrackDragExportError.invalidItem("Source file is no longer loaded.")
+        }
+        return try await dragExportService.exportItem(
+            item,
+            from: file,
+            preferences: preferences,
+            mkvextractURL: mkvextractURL
+        )
     }
 
     public func revealLastOutputInFinder() {
@@ -1439,16 +2051,26 @@ public final class AppViewModel {
         filesMutationCount += 1
         if files.isEmpty {
             hasCompletedExtraction = false
+            failedFileIDs.removeAll()
         }
-        if !selectedFileIDs.isEmpty && files.count != oldCount {
+        if files.count != oldCount {
             let validIDs = Set(files.map(\.id))
-            let pruned = selectedFileIDs.intersection(validIDs)
-            if pruned != selectedFileIDs {
-                selectedFileIDs = pruned
+            if !selectedFileIDs.isEmpty {
+                let pruned = selectedFileIDs.intersection(validIDs)
+                if pruned != selectedFileIDs {
+                    selectedFileIDs = pruned
+                }
+            }
+            if !failedFileIDs.isEmpty {
+                let prunedFailed = failedFileIDs.filter { validIDs.contains($0) }
+                if prunedFailed != failedFileIDs {
+                    failedFileIDs = prunedFailed
+                }
             }
         }
         rebuildDerivedState(recomputeBatch: !isUpdatingExpansionOnly)
         if !isUpdatingExpansionOnly {
+            syncPersistedFileListPaths()
             syncMenuState()
         }
     }
@@ -1471,6 +2093,122 @@ public final class AppViewModel {
         if summary.hasAnyChecked != hasAnyCheckedItem {
             hasAnyCheckedItem = summary.hasAnyChecked
         }
+        recomputePreFlightSummary()
+    }
+
+    public func recomputePreFlightSummary() {
+        let plans = buildExtractionPlans()
+        guard !plans.isEmpty else {
+            let empty = ExtractionPreFlightSummary(collisionPolicy: preferences.existingFileBehavior)
+            if empty != preFlightSummary {
+                preFlightSummary = empty
+            }
+            return
+        }
+
+        let resolvedBatch: [ResolvedExtractionCommand]
+        if isDemoSnapshotMode {
+            resolvedBatch = MKVExtractRunner.resolveBatchPlans(plans, fileExists: { _ in false })
+        } else {
+            // Cache per-directory entry sets once so large batches (e.g., 200 files x 50 fonts)
+            // avoid thousands of redundant stat() syscalls on @MainActor while remaining exact.
+            var dirEntriesCache: [String: Set<String>] = [:]
+            let fm = FileManager.default
+            resolvedBatch = MKVExtractRunner.resolveBatchPlans(plans) { candidateURL in
+                let parentPath = candidateURL.deletingLastPathComponent().standardizedFileURL.path
+                let entries: Set<String>
+                if let cached = dirEntriesCache[parentPath] {
+                    entries = cached
+                } else {
+                    let loaded: Set<String>
+                    if let names = try? fm.contentsOfDirectory(atPath: parentPath) {
+                        loaded = Set(names.map { $0.folding(options: .caseInsensitive, locale: nil) })
+                    } else {
+                        loaded = []
+                    }
+                    dirEntriesCache[parentPath] = loaded
+                    entries = loaded
+                }
+                let foldedName = candidateURL.lastPathComponent.folding(options: .caseInsensitive, locale: nil)
+                guard entries.contains(foldedName) else { return false }
+                return fm.fileExists(atPath: candidateURL.path)
+            }
+        }
+
+        var outputCount = 0
+        var collisionCount = 0
+        var estimatedBytes: Int64 = 0
+        let sizeProvider = sourceFileSizeProvider
+
+        for (plan, resolved) in zip(plans, resolvedBatch) {
+            outputCount += resolved.outputFiles.count
+            collisionCount += resolved.collisionCount
+            let planBytes = ExtractionPreFlightSummary.estimatedBytes(for: plan, sourceFileSize: sizeProvider)
+            estimatedBytes = estimatedBytes.addingReportingOverflow(planBytes).overflow
+                ? Int64.max
+                : estimatedBytes + planBytes
+        }
+
+        let availableDiskBytes: Int64?
+        if isDemoSnapshotMode {
+            availableDiskBytes = nil
+        } else {
+            var seenDirs: Set<String> = []
+            var minFree: Int64?
+            for plan in plans {
+                let dirPath = plan.outputDirectory.standardizedFileURL.path
+                guard seenDirs.insert(dirPath).inserted else { continue }
+                if let free = volumeStorageService.availableDiskBytes(for: plan.outputDirectory) {
+                    minFree = minFree.map { min($0, free) } ?? free
+                }
+            }
+            availableDiskBytes = minFree
+        }
+
+        let updated = ExtractionPreFlightSummary(
+            fileCount: plans.count,
+            outputCount: outputCount,
+            estimatedBytes: estimatedBytes,
+            collisionCount: collisionCount,
+            collisionPolicy: preferences.existingFileBehavior,
+            availableDiskBytes: availableDiskBytes
+        )
+        if updated != preFlightSummary {
+            preFlightSummary = updated
+        }
+    }
+
+    private func syncPersistedFileListPaths() {
+        guard !isDemoSnapshotMode else { return }
+        guard preferences.restoreFileListAtRelaunch else {
+            userDefaults.removeObject(forKey: UserDefaultsKey.persistedFileListPaths)
+            return
+        }
+        let paths = files.map { $0.url.standardizedFileURL.path }
+        if paths.isEmpty {
+            userDefaults.removeObject(forKey: UserDefaultsKey.persistedFileListPaths)
+        } else {
+            userDefaults.set(paths, forKey: UserDefaultsKey.persistedFileListPaths)
+        }
+    }
+
+    private static func affectsPreFlight(_ lhs: ExtractionPreferences, _ rhs: ExtractionPreferences) -> Bool {
+        lhs.existingFileBehavior != rhs.existingFileBehavior
+            || lhs.createSubfolderPerFile != rhs.createSubfolderPerFile
+            || lhs.filenameStyle != rhs.filenameStyle
+            || lhs.languageCodeFormat != rhs.languageCodeFormat
+            || lhs.includeTrackNameInFilenames != rhs.includeTrackNameInFilenames
+            || lhs.appendForcedTag != rhs.appendForcedTag
+            || lhs.includeSDHTag != rhs.includeSDHTag
+            || lhs.sdhTagStyle != rhs.sdhTagStyle
+            || lhs.includeCommentaryTag != rhs.includeCommentaryTag
+            || lhs.includeDefaultTag != rhs.includeDefaultTag
+            || lhs.customFilenameTemplate != rhs.customFilenameTemplate
+            || lhs.extractAttachmentsToFontsFolder != rhs.extractAttachmentsToFontsFolder
+            || lhs.deduplicateBatchFonts != rhs.deduplicateBatchFonts
+            || lhs.chapterFormat != rhs.chapterFormat
+            || lhs.chapterExportFormat != rhs.chapterExportFormat
+            || lhs.subtitleConversionFormat != rhs.subtitleConversionFormat
     }
 
     private static func buildVisibleRows(
@@ -1823,12 +2561,13 @@ public final class AppViewModel {
 
 // MARK: - Bounded Extraction Progress & Log Coalescer
 
-/// Coalesces rapid `mkvextract --gui-mode` output lines (~50 ms batches) to prevent
-/// MainActor Task flooding and guards against out-of-order progress ticks across file boundaries.
+    /// Coalesces rapid `mkvextract --gui-mode` output lines (~50 ms batches) to prevent
+    /// MainActor Task flooding and guards against out-of-order progress ticks across concurrent workers.
 private final class ExtractionMessageCoalescer: Sendable {
     private static let maxBufferedLogsPerFlush = 250
 
-    private let expectedFileIndex: Int
+    private let runID: UUID
+    private let fileID: UUID
     private let fileName: String
     private let state = OSAllocatedUnfairLock(initialState: BufferState())
 
@@ -1840,8 +2579,9 @@ private final class ExtractionMessageCoalescer: Sendable {
         var finished = false
     }
 
-    init(expectedFileIndex: Int, fileName: String) {
-        self.expectedFileIndex = expectedFileIndex
+    init(runID: UUID, fileID: UUID, fileName: String) {
+        self.runID = runID
+        self.fileID = fileID
         self.fileName = fileName
     }
 
@@ -1867,7 +2607,7 @@ private final class ExtractionMessageCoalescer: Sendable {
         }
 
         if shouldSchedule {
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self, weak model] in
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(50)) { @Sendable [weak self, weak model] in
                 guard let self else { return }
                 Task { @MainActor in
                     guard let model else { return }
@@ -1900,10 +2640,10 @@ private final class ExtractionMessageCoalescer: Sendable {
             return (progress, logs)
         }
 
-        guard model.currentFileIndex == expectedFileIndex else { return }
+        guard model.activeExtractionRunID == runID else { return }
 
         if let pct = batch.progress, model.isExtracting {
-            model.currentFileProgress = Double(pct) / 100.0
+            model.updateWorkerProgress(fileID: fileID, fraction: Double(pct) / 100.0)
         }
         if !batch.logs.isEmpty {
             model.appendLogs(batch.logs)

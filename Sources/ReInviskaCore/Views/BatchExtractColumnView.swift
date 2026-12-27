@@ -10,8 +10,11 @@ public struct BatchExtractColumnView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Batch Extract")
-                    .font(.headline)
+                HStack {
+                    Text("Batch Extract").font(.headline)
+                    Spacer()
+                    SelectionPresetsMenu(model: model)
+                }
 
                 ZStack {
                     Color(nsColor: .textBackgroundColor)
@@ -25,9 +28,9 @@ public struct BatchExtractColumnView: View {
                     } else {
                         ScrollView(.vertical) {
                             VStack(alignment: .leading, spacing: 4) {
-                                if showsLanguageFlagSection {
-                                    BatchSectionHeader(title: "By Track Number")
-                                }
+                                TrackNameMatchView(model: model)
+                                Divider()
+                                BatchSectionHeader(title: "By Track Number")
 
                                 ForEach(model.batchExtractItems) { item in
                                     BatchToggleRow(title: item.title, state: item.selectionState) {
@@ -35,7 +38,7 @@ public struct BatchExtractColumnView: View {
                                     }
                                 }
 
-                                if showsLanguageFlagSection {
+                                if !model.batchLanguageFlagItems.isEmpty {
                                     Divider()
                                         .padding(.vertical, 4)
 
@@ -44,6 +47,15 @@ public struct BatchExtractColumnView: View {
                                     ForEach(model.batchLanguageFlagItems) { item in
                                         BatchToggleRow(title: item.title, state: item.selectionState) {
                                             model.toggleBatchLanguageFlagItem(item.key)
+                                        }
+                                    }
+                                }
+                                if !model.batchCodecItems.isEmpty {
+                                    Divider().padding(.vertical, 4)
+                                    BatchSectionHeader(title: "By Codec")
+                                    ForEach(model.batchCodecItems) { item in
+                                        BatchToggleRow(title: item.title, state: item.selectionState) {
+                                            model.toggleBatchCodecItem(item.key)
                                         }
                                     }
                                 }
@@ -61,47 +73,15 @@ public struct BatchExtractColumnView: View {
             }
             .frame(maxHeight: .infinity)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("For selected tracks:")
-                    .font(.headline)
-
-                Toggle("Extract timecodes", isOn: $model.extractTimecodes)
-                    .toggleStyle(.checkbox)
-
-                Toggle("Extract cues", isOn: $model.extractCues)
-                    .toggleStyle(.checkbox)
+            HStack(spacing: 12) {
+                Toggle("Timecodes", isOn: $model.extractTimecodes)
+                    .help("Extract timecodes for selected tracks")
+                Toggle("Cues", isOn: $model.extractCues)
+                    .help("Extract cues for selected tracks")
             }
-            .padding(.top, 2)
-
-            VStack(spacing: 8) {
-                Button {
-                    model.clearList()
-                } label: {
-                    Text("Clear List")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.regular)
-                .disabled(model.files.isEmpty || model.isExtracting)
-                .help("Clear all loaded files (Shift-Command-C)")
-
-                Button {
-                    model.beginExtraction()
-                } label: {
-                    Text("Begin")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .disabled(!model.canBeginExtraction)
-                .help("Begin extracting checked items (Shift-Command-B)")
-            }
-            .padding(.top, 2)
+            .toggleStyle(.checkbox)
         }
         .frame(width: 240)
-    }
-
-    private var showsLanguageFlagSection: Bool {
-        !model.batchLanguageFlagItems.isEmpty
     }
 }
 
@@ -132,11 +112,62 @@ private struct BatchToggleRow: View {
             Text(title)
                 .font(.body)
                 .lineLimit(1)
+                .help(title)
 
             Spacer(minLength: 4)
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
         .onTapGesture(perform: onToggle)
+    }
+}
+
+private struct TrackNameMatchView: View {
+    let model: AppViewModel
+    @State private var query = ""
+    @State private var isRegex = false
+    @State private var type: MKVTrackType?
+
+    var body: some View {
+        DisclosureGroup("Track Name Match") {
+            VStack(alignment: .leading, spacing: 6) {
+                TextField(isRegex ? "Regular expression" : "Contains…", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    TrackTypePicker(type: $type).labelsHidden()
+                    Toggle("Regex", isOn: $isRegex)
+                }
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if SelectionRule.isValidNamePattern(query, isRegex: isRegex) {
+                        let count = model.matchingTrackCount(forNameQuery: query, isRegex: isRegex, trackType: type)
+                        BatchToggleRow(
+                            title: count == 1 ? "1 matching track" : "\(count) matching tracks",
+                            state: model.selectionState(matchingTrackName: query, isRegex: isRegex, trackType: type)
+                        ) {
+                            model.toggleTracks(matchingName: query, isRegex: isRegex, trackType: type)
+                        }
+                        .disabled(count == 0)
+                    } else {
+                        Label("Invalid expression", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .controlSize(.small)
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+struct TrackTypePicker: View {
+    @Binding var type: MKVTrackType?
+
+    var body: some View {
+        Picker("Track type", selection: $type) {
+            Text("All types").tag(nil as MKVTrackType?)
+            ForEach(MKVTrackType.allCases, id: \.self) { type in
+                Text(type.rawValue.capitalized).tag(type)
+            }
+        }
     }
 }

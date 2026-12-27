@@ -6,6 +6,13 @@ public struct MainWindowView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var clickExclusions = NSHashTable<NSView>.weakObjects()
+    private let tint = ChromeTint()
+
+    private var showsTray: Bool {
+        model.activeProgressStyle == .modern && model.isModernProgressTrayVisible
+    }
+
     public init(model: AppViewModel) {
         self.model = model
     }
@@ -14,24 +21,39 @@ public struct MainWindowView: View {
         VStack(spacing: 0) {
             statusBanners
 
-            HStack(alignment: .bottom, spacing: 14) {
-                VStack(alignment: .leading, spacing: 10) {
+            VStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 14) {
                     FilesListView(model: model)
-                    outputDirectoryBar
+                    BatchExtractColumnView(model: model)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                BatchExtractColumnView(model: model)
-                    .frame(maxHeight: .infinity)
+                outputDirectoryBar
+                extractionBar
             }
             .padding(16)
+
+            if showsTray {
+                ModernProgressTrayView(model: model)
+                    .background {
+                        TrayClickRegion(exclusions: clickExclusions, onOutside: {
+                            model.handleClickOutsideModernProgressTray()
+                        })
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+            }
         }
+        .animation(ThemeMotion.progressTray(reduceMotion: reduceMotion), value: showsTray)
         .frame(minWidth: 760, minHeight: 480)
+        .toolbar { mainToolbar }
         .noInitialFocus()
         .task {
             await model.performStartupChecks()
         }
-        .sheet(isPresented: $model.isShowingProgressSheet) {
+        .sheet(isPresented: Binding(
+            get: { model.activeProgressStyle == .classic && model.isShowingProgressSheet },
+            set: { if !$0, model.activeProgressStyle == .classic { model.dismissProgressSheet() } }
+        )) {
             ExtractionProgressSheet(model: model)
                 .interactiveDismissDisabled(model.isExtracting)
                 .reInviskaTheme(model)
@@ -42,10 +64,7 @@ public struct MainWindowView: View {
             }
             .reInviskaTheme(model)
         }
-        .sheet(isPresented: $model.isShowingLogSheet) {
-            ExtractionLogView(model: model)
-                .reInviskaTheme(model)
-        }
+        .modifier(ExtractionLogSheet(model: model, inClassicSheet: false))
         .alert(
             "Re:Inviska",
             isPresented: Binding(
@@ -61,6 +80,56 @@ public struct MainWindowView: View {
         }
     }
 
+    @ToolbarContentBuilder
+    private var mainToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button("Add Files…", systemImage: "plus") { model.presentAddFilesPanel() }
+                .help("Add Files (⌘O)")
+            Button("Add Directory…", systemImage: "folder.badge.plus") { model.presentAddDirectoryPanel() }
+                .help("Add Directory")
+        }
+        ToolbarSpacer(.fixed, placement: .primaryAction)
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button("Set Output…", systemImage: "folder.badge.gearshape") { model.presentOutputDirectoryPanel() }
+                .help("Choose Output Directory (⇧⌘O)")
+        }
+        ToolbarSpacer(.fixed, placement: .primaryAction)
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button("View Log", systemImage: "text.document") { model.isShowingLogSheet = true }
+                .background { TrayClickRegion(exclusions: clickExclusions) }
+                .help("View Extraction Log")
+            Button("Settings…", systemImage: "gearshape") { openSettings() }
+                .background { TrayClickRegion(exclusions: clickExclusions) }
+                .help("Settings (⌘,)")
+        }
+    }
+
+    private var extractionBar: some View {
+        let summary = model.preFlightSummary
+        return HStack(spacing: 10) {
+            if summary.hasInsufficientDiskSpace {
+                Label("Low disk space", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help("Estimated output exceeds the \(summary.formattedAvailableDiskBytes ?? "") available.")
+            }
+            Text(summary.formattedSummary)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .help(summary.formattedSummary)
+            Spacer(minLength: 0)
+            Button("Clear List") { model.clearList() }
+                .buttonStyle(.glass)
+                .disabled(model.files.isEmpty || model.isExtracting)
+                .help("Clear all loaded files (⇧⌘C)")
+            Button("Begin Extract", systemImage: "arrow.down.doc") { model.beginExtraction() }
+                .buttonStyle(.glassProminent)
+                .tint(model.preferences.accentColor.tintColor)
+                .disabled(!model.canBeginExtraction)
+                .help("Begin extracting checked items (⇧⌘B)")
+        }
+    }
+
     // MARK: - Status Banners
 
     /// Release shown in the update banner, or `nil` while the banner is hidden or dismissed.
@@ -68,18 +137,37 @@ public struct MainWindowView: View {
         model.shouldShowAppUpdateBanner ? model.availableAppUpdate : nil
     }
 
-    /// Floating Liquid Glass banners above the (opaque) content. Both can show at once; they share
-    /// one `GlassEffectContainer` so neighbouring glass blends instead of sampling itself.
+    /// A single sampling region for the banners above the opaque content.
     @ViewBuilder
     private var statusBanners: some View {
         let showsMissingTools = !model.isToolsReady
         let release = bannerRelease
+        let warning = model.toolDiscovery.versionWarning
 
         GlassEffectContainer(spacing: 8) {
             VStack(spacing: 8) {
                 if showsMissingTools {
                     missingToolsBanner
                         .transition(bannerTransition)
+                }
+                if let warning {
+                    Button {
+                        model.selectedSettingsTab = .commandLineTools
+                        openSettings()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            Text(warning).font(.subheadline).multilineTextAlignment(.leading)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Command Line Tools settings")
+                    .bannerChrome(tint(model), interactive: true)
+                    .background { TrayClickRegion(exclusions: clickExclusions) }
+                    .transition(bannerTransition)
                 }
                 if let release {
                     appUpdateBanner(release)
@@ -88,13 +176,14 @@ public struct MainWindowView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, showsMissingTools || release != nil ? 12 : 0)
+        .padding(.top, showsMissingTools || warning != nil || release != nil ? 12 : 0)
         .animation(ThemeMotion.banner(reduceMotion: reduceMotion), value: showsMissingTools)
         .animation(ThemeMotion.banner(reduceMotion: reduceMotion), value: release)
+        .animation(ThemeMotion.banner(reduceMotion: reduceMotion), value: warning)
     }
 
     private var bannerTransition: AnyTransition {
-        reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
+        reduceMotion ? .opacity : .move(edge: .top)
     }
 
     private var missingToolsBanner: some View {
@@ -116,11 +205,11 @@ public struct MainWindowView: View {
             Button("Open Settings to Install…") {
                 model.selectedSettingsTab = .commandLineTools
                 openSettings()
-                NSApp.activate(ignoringOtherApps: true)
             }
+            .background { TrayClickRegion(exclusions: clickExclusions) }
             .controlSize(.small)
         }
-        .bannerChrome()
+        .bannerChrome(tint(model))
     }
 
     private func appUpdateBanner(_ release: AppRelease) -> some View {
@@ -157,7 +246,7 @@ public struct MainWindowView: View {
             .help("Hide until a newer version is released")
             .accessibilityLabel("Dismiss update notice")
         }
-        .bannerChrome()
+        .bannerChrome(tint(model))
     }
 
     private var outputDirectoryBar: some View {
@@ -177,6 +266,7 @@ public struct MainWindowView: View {
             } label: {
                 Image(systemName: "folder")
             }
+            .buttonStyle(.glass)
             .help("Choose Output Directory (Shift-Command-O)")
             .accessibilityLabel("Choose Output Directory")
         }
@@ -185,10 +275,48 @@ public struct MainWindowView: View {
 
 private extension View {
     /// Shared layout + Liquid Glass surface for the top banners (glass applied last, after layout).
-    func bannerChrome() -> some View {
+    func bannerChrome(_ tint: Color?, interactive: Bool = false) -> some View {
         padding(.horizontal, 14)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassEffect(.regular, in: .rect(cornerRadius: 12))
+            .buttonStyle(.glass)
+            .glassEffect(.regular.tint(tint).interactive(interactive), in: .rect(cornerRadius: 12))
+    }
+}
+
+/// A local monitor sees clicks swallowed by controls and scroll views. Only the tray
+/// installs one. Log and Settings register their live bounds as additional exclusions.
+private struct TrayClickRegion: NSViewRepresentable {
+    let exclusions: NSHashTable<NSView>
+    var onOutside: (@MainActor () -> Void)?
+
+    final class Coordinator {
+        var monitor: Any?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let region = NSView()
+        exclusions.add(region)
+        if let onOutside {
+            context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) {
+                [weak region] event in
+                guard let window = region?.window, event.window === window,
+                      NSApp.isActive, window.isKeyWindow, window.attachedSheet == nil,
+                      !exclusions.allObjects.contains(where: { view in
+                          view.window === window && view.bounds.contains(view.convert(event.locationInWindow, from: nil))
+                      }) else { return event }
+                onOutside()
+                return event
+            }
+        }
+        return region
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor) }
     }
 }

@@ -187,6 +187,7 @@ public final class AppViewModel {
     @ObservationIgnored private var activeWorkerIDs: [UUID] = []
     @ObservationIgnored private var extractionStartDate: Date?
     @ObservationIgnored private var smoothedETA: TimeInterval?
+    @ObservationIgnored private var finderExportDirectories: Set<URL> = []
     @ObservationIgnored private var activeScanCount: Int = 0
     @ObservationIgnored private var isUpdatingExpansionOnly: Bool = false
     @ObservationIgnored internal var filesMutationCount: Int = 0
@@ -275,6 +276,10 @@ public final class AppViewModel {
         }
         activeAuxiliaryTasks.removeAll()
 
+        for directory in finderExportDirectories {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        finderExportDirectories.removeAll()
         ProcessRunner.terminateAllActiveProcesses()
         MKVToolNixInstallerService.detachAllActiveMountsSync()
     }
@@ -362,11 +367,14 @@ public final class AppViewModel {
         await refreshToolStatus(checkLatestOnline: true)
         // SwiftUI can replace the window task while a cold document launch is
         // discovering tools. Leave the queue intact for the replacement task.
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !didFinishInitialToolCheck else { return }
         didFinishInitialToolCheck = true
 
-        if isToolsReady {
-            await restorePersistedFilesIfEnabled()
+        if isToolsReady, !isDemoSnapshotMode {
+            // Restoration belongs to the model if the window task is replaced mid-scan.
+            await trackTask { model in
+                await model.restorePersistedFilesIfEnabled()
+            }.value
         }
 
         if !queuedOpenURLs.isEmpty {
@@ -2005,6 +2013,19 @@ public final class AppViewModel {
         )
     }
 
+    // Finder may still be reading the staged file after the drag session ends.
+    func retainFinderExport(_ result: TrackDragExportResult) {
+        finderExportDirectories.insert(result.stagingDirectory)
+    }
+
+    func installFont(_ attachment: MKVAttachment, from fileID: UUID) async throws -> FontInstallItemStatus {
+        let result = try await exportItemForDrag(.attachment(attachment), from: fileID)
+        defer { try? FileManager.default.removeItem(at: result.stagingDirectory) }
+        let candidate = FontInstallCandidate(sourceURL: result.exportedFileURL, contentType: attachment.contentType)
+        let summary = try await fontInstallerService.installFonts([candidate], collisionBehavior: preferences.existingFileBehavior)
+        return summary.results.first?.status ?? .failed(reason: "No font was installed.")
+    }
+
     public func revealLastOutputInFinder() {
         if let dir = lastOutputDirectories.first {
             NSWorkspace.shared.open(dir)
@@ -2211,7 +2232,7 @@ public final class AppViewModel {
             || lhs.subtitleConversionFormat != rhs.subtitleConversionFormat
     }
 
-    private static func buildVisibleRows(
+    static func buildVisibleRows(
         files: [MKVFile],
         detectTagsAndCuesheets: Bool
     ) -> [FilesListRow] {

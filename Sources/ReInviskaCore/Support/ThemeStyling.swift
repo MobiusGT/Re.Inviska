@@ -118,8 +118,12 @@ public extension View {
 
 // MARK: - Motion
 
-/// Shared springs. Every helper returns `nil` (no animation) when Reduce Motion is on.
+/// Shared springs with reduced-motion alternatives.
 enum ThemeMotion {
+    static func progressTray(reduceMotion: Bool) -> Animation {
+        reduceMotion ? .easeInOut(duration: 0.15) : .smooth(duration: 0.35)
+    }
+
     /// File / attachment disclosure.
     static func disclosure(reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.1)
@@ -138,5 +142,19 @@ enum ThemeMotion {
     /// Small in-place value changes (filename preview, copy confirmation).
     static func valueChange(reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .snappy(duration: 0.2)
+    }
+}
+
+// The system adapts regular glass to accessibility settings. Remove the decorative
+// wash in high contrast and reduce transparency so it never competes with text.
+struct ChromeTint: DynamicProperty {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.appearsActive) private var appearsActive
+
+    @MainActor func callAsFunction(_ model: AppViewModel) -> Color? {
+        guard !reduceTransparency, contrast != .increased else { return nil }
+        if #available(macOS 27, *), !appearsActive { return nil }
+        return (model.preferences.accentColor.tintColor ?? .accentColor).opacity(0.16)
     }
 }

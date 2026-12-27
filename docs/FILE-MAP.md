@@ -38,16 +38,21 @@
 | Intents | `Sources/ReInviskaCore/Intents/ReInviskaShortcuts.swift` | `ExtractWithPresetIntent` (`AppIntent`: preset resolution + headless extraction), `ExtractPresetResolution`, `ExtractWithPresetSummary`, `ReInviskaShortcutsProvider` (`AppShortcutsProvider`) |
 | ViewModel | `Sources/ReInviskaCore/ViewModels/AppViewModel.swift` | `AppViewModel` (`@MainActor @Observable`): files, selection, `ExtractionPreferences.load`/`persist`, Batch Extract, Selection Presets, `preFlightSummary`, byte-weighted `overallBatchProgress` + smoothed `estimatedTimeRemaining`, 2-file SSD concurrent `TaskGroup` with pre-reserved batch paths, `failedFileIDs`/`retryFailedExtractions`, `saveExtractionLog(to:)`, relaunch file-list persistence, Modern Progress state machine (snapshot style, hover-pausable delay, click-outside, add-files, pinning, master-switch helpers), notifications/drag/font facades, `enterDemoSnapshotMode()`; `ExtractionMessageCoalescer` |
 | ViewModel | `Sources/ReInviskaCore/ViewModels/MenuState.swift` | `MenuState`: menu enablement snapshot |
-| View | `Sources/ReInviskaCore/Views/MainWindowView.swift` | `MainWindowView`: split layout, Liquid Glass status banners (missing tools, app update), output folder, themed sheets |
-| View | `Sources/ReInviskaCore/Views/FilesListView.swift` | `FilesListView` + Equatable row views, glass drop pill, `CopyCommandMenuItem`, `validatedDroppedFileURL` |
-| View | `Sources/ReInviskaCore/Views/BatchExtractColumnView.swift` | `BatchExtractColumnView`: By Track Number + By Language & Flag tri-state rows |
-| View | `Sources/ReInviskaCore/Views/ExtractionProgressSheet.swift` | Batch progress sheet with live progress, status, and cancel controls |
-| View | `Sources/ReInviskaCore/Views/ExtractionLogView.swift` | Bounded extraction log view, `CopyCommandButton`, `Pasteboard` |
+| View | `Sources/ReInviskaCore/Views/MainWindowView.swift` | `MainWindowView`: grouped toolbar, tool version/install and app update banners, pre-flight bar, Classic sheet / integrated Modern tray, `TrayClickRegion` window-scoped dismissal |
+| View | `Sources/ReInviskaCore/Views/FilesListView.swift` | `FilesListView`: searchable file and track rows, flag badges, drag exports, Install Font, glass drop pill, `CopyCommandMenuItem`, `validatedDroppedFileURL` |
+| View | `Sources/ReInviskaCore/Views/TrackDisplay.swift` | `TrackDisplay`: localized language, compact track metadata, selection-preserving `filteredFiles` projection |
+| View | `Sources/ReInviskaCore/Views/FinderExport.swift` | `FinderExport`: lazy `Transferable` file or VobSub folder via `AppViewModel.exportItemForDrag` |
+| View | `Sources/ReInviskaCore/Views/BatchExtractColumnView.swift` | `BatchExtractColumnView`: positional, language, flag and codec rows, `TrackNameMatchView` and `TrackTypePicker` |
+| View | `Sources/ReInviskaCore/Views/SelectionPresetsMenu.swift` | `SelectionPresetsMenu`, `NewSelectionPresetView`: create, apply, auto-apply and delete selection presets |
+| View | `Sources/ReInviskaCore/Views/ExtractionProgressContentView.swift` | `ExtractionProgressContentView`, `ProgressStatusSymbol`: shared weighted batch and file meters, ETA, post-processing summary and actions |
+| View | `Sources/ReInviskaCore/Views/ExtractionProgressSheet.swift` | `ExtractionProgressSheet`: Classic host with nested log presentation |
+| View | `Sources/ReInviskaCore/Views/ModernProgressTrayView.swift` | `ModernProgressTrayView`: glass outcome transition and hover pause/resume |
+| View | `Sources/ReInviskaCore/Views/ExtractionLogView.swift` | `ExtractionLogView`, `ExtractionLogSheet`: opaque live log, missing ASS fonts, retry after dismissal, `SaveLogButton`, `CopyCommandButton`, `Pasteboard` |
 | View | `Sources/ReInviskaCore/Views/JSONInspectorSheet.swift` | On-demand `mkvmerge -J` pretty JSON viewer sheet |
 | View | `Sources/ReInviskaCore/Views/AboutView.swift` | About panel (version, GitHub link, app update controls) |
 | View | `Sources/ReInviskaCore/Views/Settings/*.swift` | `SettingsView` (+ `AppUpdateStatusLabel`, `AppUpdateActionButtons`), `PreferencesSettingsView`, `CommandLineToolsSettingsView` |
 | View | `Sources/ReInviskaCore/Views/Components/*.swift` | `TriStateCheckbox` (SwiftUI multi-source `Toggle`, `Equatable`), `NoInitialFocusModifier` |
-| Support | `Sources/ReInviskaCore/Support/ThemeStyling.swift` | `AppAppearance.colorScheme`, `AppAccentColor.tintColor` (teal `#5E9A8E`), `AppThemeController`, `.reInviskaTheme(_:)`, `ThemeMotion` |
+| Support | `Sources/ReInviskaCore/Support/ThemeStyling.swift` | `AppAppearance.colorScheme`, `AppAccentColor.tintColor` (teal `#5E9A8E`), `AppThemeController`, `.reInviskaTheme(_:)`, `ThemeMotion`, `ChromeTint` |
 | Support | `Sources/ReInviskaCore/Support/DemoSnapshotData.swift` | `DemoLaunchOptions`, `DemoSnapshotData.makeDemoViewModel()`: offline dark-mode fixture (in-memory defaults, stub update transport, `~/` paths only) |
 | Test | `Tests/ReInviskaCoreTests/FilenameFormatterTests.swift` | Naming, ISO 639-1, Media Server SDH/commentary/default + `.hi` guard, custom filename templates, sanitization/containment, Unicode/RLO/NFD-NFC checks, v1.1/v1.2 preferences & subfolder suites |
 | Test | `Tests/ReInviskaCoreTests/MKVExtractRunnerTests.swift` | `MKVExtractRunnerTests` (`.serialized`: process, e2e, Wave 2B staged conversion/batch dedup/ASS missing-font integration), `ParallelMKVExtractRunnerTests` (pure `resolvePlan` / `resolveBatchPlans` cross-file VobSub & conversion collision safety, `--raw`, link guards, APFS folding, `shellEscapedCommand`) |
@@ -65,6 +70,7 @@
 | Test | `Tests/ReInviskaCoreTests/DemoSnapshotDataTests.swift` | Demo fixture richness, no absolute home-directory paths, offline guards, launch flags, theme mapping |
 | Test | `Tests/ReInviskaCoreTests/MKVMergeInspectorTests.swift` | `mkvmerge -J` decoding: all 7 Matroska flags, `enabled_track`, rich string/int metadata, VFW `WVC1` FourCC |
 | Test | `Tests/ReInviskaCoreTests/CodecExtensionMapperTests.swift` | Parameterized full codec table, VFW FourCC (`WVC1` vs. non-VC-1), companion extensions, unknown `.bin` / `--raw` |
+| Test | `Tests/ReInviskaCoreTests/TrackDisplayTests.swift` | Localized codes, metadata units and missing values, filter disclosure and selection, Finder names and companions |
 | Test | `Tests/ReInviskaCoreTests/TriStateCheckboxTests.swift` | Tri-state source mapping (single `onToggle` per click) |
 | Test | `Tests/ReInviskaCoreTests/MKVToolNixInstallerServiceTests.swift` | Installer checksum, signature, and DMG mount verification |
 | Test | `Tests/ReInviskaCoreTests/ToolDiscoveryServiceTests.swift` | 5-tier tool discovery priority & MKVToolNix minimum-version parser/check |

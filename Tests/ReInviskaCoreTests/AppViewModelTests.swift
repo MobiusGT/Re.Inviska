@@ -1,7 +1,9 @@
 import Foundation
 import os
 @testable import ReInviskaCore
+import SwiftUI
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("AppViewModel")
 @MainActor
@@ -2007,6 +2009,9 @@ extension AppViewModelTests {
                 ;;
             esac
             printf "exported:%s" "$MODE" > "$OUT"
+            case "$OUT" in
+              *.sub) printf "index" > "${OUT%.sub}.idx" ;;
+            esac
             echo "#GUI#progress 100%"
             exit 0
             """
@@ -2036,10 +2041,65 @@ extension AppViewModelTests {
             #expect(tagsResult.exportedFileURL.lastPathComponent == "Episode_01_tags.xml")
             #expect(try String(contentsOf: tagsResult.exportedFileURL, encoding: .utf8) == "exported:tags")
 
+            // Drive the UI facades through the same runner, with no real font registration.
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let fonts = work.appendingPathComponent("Fonts", isDirectory: true)
+            let model = AppViewModel(
+                userDefaults: scratch.defaults,
+                fontInstallerService: FontInstallerService(targetFontsDirectory: fonts) { _ in [:] },
+                dragExportService: service
+            )
+            model.toolDiscovery = ToolDiscoveryResult(
+                mkvmergeURL: mockExtract, mkvextractURL: mockExtract, source: .customDirectory, installedVersion: "99.0"
+            )
+            model.files = [file]
+            let before = try FileManager.default.contentsOfDirectory(atPath: work.path)
+            let status = try await model.installFont(attachment, from: file.id)
+            let installed = fonts.appendingPathComponent(attachment.fileName)
+            #expect(status == .installed(destinationURL: installed))
+            #expect(try String(contentsOf: installed, encoding: .utf8) == "exported:attachments")
+            let after = try FileManager.default.contentsOfDirectory(atPath: work.path)
+            #expect(Set(after).subtracting(before) == ["Fonts"])
+
+            let transfer = FinderExport(model: model, file: file, item: .track(track))
+            let provider = NSItemProvider()
+            provider.register(transfer)
+            let payload = try await Self.readTransfer(provider, type: .data) { url in
+                try String(contentsOf: url, encoding: .utf8)
+            }
+            #expect(payload == "exported:tracks")
+            #expect(provider.suggestedName == trackResult.exportedFileURL.lastPathComponent)
+
+            let vobSub = MKVTrack(id: 3, type: .subtitles, typeIndex: 2, codec: "VobSub", codecID: "S_VOBSUB")
+            model.files[0].tracks.append(vobSub)
+            let pair = FinderExport(model: model, file: model.files[0], item: .track(vobSub))
+            let folder = NSItemProvider()
+            folder.register(pair)
+            let filenames = try await Self.readTransfer(folder, type: .folder) { url in
+                try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
+            }
+            #expect(filenames == [pair.name + ".idx", pair.name + ".sub"])
+            #expect(folder.suggestedName == pair.name)
+
             // Invalid item (no chapters on file) throws cleanly.
             let emptyFile = MKVFile(url: mkvURL, chaptersCount: 0, hasTags: false)
             await #expect(throws: TrackDragExportError.self) {
                 _ = try await service.exportItem(.chapters, from: emptyFile, preferences: prefs, mkvextractURL: mockExtract)
+            }
+        }
+
+        private static func readTransfer<T: Sendable>(
+            _ provider: NSItemProvider, type: UTType, read: @escaping @Sendable (URL) throws -> T
+        ) async throws -> T {
+            try await withCheckedThrowingContinuation { continuation in
+                _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
+                    guard let url else {
+                        continuation.resume(throwing: error ?? TrackDragExportError.outputNotProduced)
+                        return
+                    }
+                    continuation.resume(with: Result { try read(url) })
+                }
             }
         }
 

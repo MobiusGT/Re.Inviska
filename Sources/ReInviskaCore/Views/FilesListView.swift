@@ -8,22 +8,48 @@ public struct FilesListView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isListFocused: Bool
     @State private var isDropTargeted = false
+    @State private var search = ""
+    @State private var collapsedMatches: Set<UUID> = []
+    @State private var fontRequest: FontRequest?
+    @State private var installingFont = false
+    @State private var fontFeedback: String?
+    private let tint = ChromeTint()
+
+    private struct FontRequest {
+        let fileID: UUID
+        let attachment: MKVAttachment
+    }
+
+    private var filtering: Bool { !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     public init(model: AppViewModel) {
         self.model = model
     }
 
     public var body: some View {
+        let files = TrackDisplay.filteredFiles(model.files, query: search, collapsed: collapsedMatches)
+        let byID = Dictionary(uniqueKeysWithValues: files.map { ($0.id, $0) })
+        let rows = filtering
+            ? AppViewModel.buildVisibleRows(files: files, detectTagsAndCuesheets: model.preferences.detectTagsAndCuesheets)
+            : model.visibleFilesListRows
+        let canDelete = !model.isExtracting && !model.selectedFileIDs.isEmpty
+            && model.selectedFileIDs.allSatisfy { byID[$0] != nil }
+
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text("Files List")
                     .font(.headline)
 
                 if !model.files.isEmpty {
-                    Text("(\(model.files.count))")
+                    Text(filtering ? "\(files.count) of \(model.files.count)" : "(\(files.count))")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                }
+
+                if installingFont {
+                    ProgressView().controlSize(.small)
+                    Text("Installing font…").font(.caption)
                 }
 
                 if model.isInspectingFiles {
@@ -44,11 +70,14 @@ public struct FilesListView: View {
                     if model.files.isEmpty {
                         emptyStateView
                             .frame(width: geometry.size.width, height: geometry.size.height)
+                    } else if files.isEmpty {
+                        ContentUnavailableView.search(text: search)
+                            .frame(width: geometry.size.width, height: geometry.size.height)
                     } else {
                         ScrollView([.vertical, .horizontal]) {
                             LazyVStack(alignment: .leading, spacing: 1) {
-                                ForEach(model.visibleFilesListRows) { row in
-                                    rowView(for: row)
+                                ForEach(rows) { row in
+                                    rowView(for: row, files: byID, canDeleteSelection: canDelete)
                                 }
                             }
                             .padding(8)
@@ -76,23 +105,54 @@ public struct FilesListView: View {
             .focused($isListFocused)
             .focusEffectDisabled()
             .onKeyPress(.delete) {
-                guard !model.selectedFileIDs.isEmpty else { return .ignored }
+                guard canDelete else { return .ignored }
                 model.removeSelectedFiles()
                 return .handled
             }
             .onKeyPress(.deleteForward) {
-                guard !model.selectedFileIDs.isEmpty else { return .ignored }
+                guard canDelete else { return .ignored }
                 model.removeSelectedFiles()
                 return .handled
             }
             .onDeleteCommand {
-                model.removeSelectedFiles()
+                if canDelete { model.removeSelectedFiles() }
             }
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleDrop(providers: providers)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .searchable(text: $search, placement: .toolbar, prompt: "Filter files and tracks")
+        .onChange(of: search) { collapsedMatches.removeAll() }
+        .confirmationDialog("Install Font?", isPresented: Binding(
+            get: { fontRequest != nil }, set: { if !$0 { fontRequest = nil } }
+        ), presenting: fontRequest) { request in
+            Button("Install Font") { installFont(request) }
+        } message: { request in
+            Text("Install \(request.attachment.fileName) for this user? Existing files follow the \(model.preferences.existingFileBehavior.displayName) policy.")
+        }
+        .alert("Font Installation", isPresented: Binding(
+            get: { fontFeedback != nil }, set: { if !$0 { fontFeedback = nil } }
+        )) {} message: {
+            Text(fontFeedback ?? "")
+        }
+    }
+
+    private func installFont(_ request: FontRequest) {
+        installingFont = true
+        Task {
+            defer { installingFont = false }
+            do {
+                switch try await model.installFont(request.attachment, from: request.fileID) {
+                case .installed(let url): fontFeedback = "Installed \(url.lastPathComponent)."
+                case .alreadyInstalled(let url): fontFeedback = "\(url.lastPathComponent) is already installed."
+                case .skipped(let reason): fontFeedback = "Skipped. \(reason)"
+                case .rejected(let reason), .failed(let reason): fontFeedback = "Couldn’t install font. \(reason)"
+                }
+            } catch {
+                fontFeedback = error.localizedDescription
+            }
+        }
     }
 
     /// Drag-hover tint plus a floating Liquid Glass pill over the (still crisp, opaque) list content.
@@ -109,7 +169,7 @@ public struct FilesListView: View {
                         .font(.subheadline.weight(.medium))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .glassEffect(.regular, in: .capsule)
+                        .glassEffect(.regular.tint(tint(model)).interactive(), in: .capsule)
                         .padding(.bottom, 14)
                         .transition(reduceMotion ? .identity : .move(edge: .bottom))
                 }
@@ -122,7 +182,11 @@ public struct FilesListView: View {
 
     private func toggleExpanded(fileID: UUID) {
         withAnimation(ThemeMotion.disclosure(reduceMotion: reduceMotion)) {
-            model.toggleFileExpanded(id: fileID)
+            if filtering {
+                if !collapsedMatches.insert(fileID).inserted { collapsedMatches.remove(fileID) }
+            } else {
+                model.toggleFileExpanded(id: fileID)
+            }
         }
     }
 
@@ -140,16 +204,17 @@ public struct FilesListView: View {
                     model.presentAddDirectoryPanel()
                 }
             }
+            .buttonStyle(.glass)
         }
         .padding()
     }
 
     @ViewBuilder
-    private func rowView(for row: FilesListRow) -> some View {
+    private func rowView(for row: FilesListRow, files: [UUID: MKVFile], canDeleteSelection: Bool) -> some View {
         switch row {
         case .fileHeader(let fileID, let fileName, let isExpanded, let isFirst):
             let isSelected = model.selectedFileIDs.contains(fileID)
-            let multiSelectedCount = (isSelected && model.selectedFileIDs.count > 1) ? model.selectedFileIDs.count : 0
+            let multiSelectedCount = (canDeleteSelection && isSelected && model.selectedFileIDs.count > 1) ? model.selectedFileIDs.count : 0
             FileHeaderRowView(
                 fileName: fileName,
                 isExpanded: isExpanded,
@@ -157,6 +222,7 @@ public struct FilesListView: View {
                 isSelected: isSelected,
                 multiSelectedCount: multiSelectedCount,
                 appearsActive: appearsActive,
+                canRemove: !model.isExtracting,
                 onToggleExpanded: { toggleExpanded(fileID: fileID) },
                 onSingleTap: { extending, range in
                     isListFocused = true
@@ -175,24 +241,26 @@ public struct FilesListView: View {
             )
             .equatable()
 
-        case .track(let fileID, let trackID, let title, let isDefault, let isForced, let isSelected):
-            TrackRowView(
-                title: title,
-                isDefault: isDefault,
-                isForced: isForced,
-                isSelected: isSelected,
-                onSetSelected: { model.setTrackSelected(fileID: fileID, trackID: trackID, isSelected: $0) }
-            )
-            .equatable()
+        case .track(let fileID, let trackID, _, _, _, _):
+            if let file = files[fileID], let track = file.tracks.first(where: { $0.id == trackID }) {
+                TrackRowView(track: track) {
+                    model.setTrackSelected(fileID: fileID, trackID: trackID, isSelected: $0)
+                }
+                .equatable()
+                .draggable(FinderExport(model: model, file: file, item: .track(track)))
+            }
 
         case .chapters(let fileID, let chaptersCount, let isSelected):
-            MetadataCheckboxRowView(
-                title: "Chapters - Number of Entries: \(chaptersCount)",
-                fixedHorizontal: true,
-                isSelected: isSelected,
-                onSetSelected: { model.setChaptersSelected(fileID: fileID, isSelected: $0) }
-            )
-            .equatable()
+            if let file = files[fileID] {
+                MetadataCheckboxRowView(
+                    title: "Chapters - Number of Entries: \(chaptersCount)",
+                    fixedHorizontal: true,
+                    isSelected: isSelected,
+                    onSetSelected: { model.setChaptersSelected(fileID: fileID, isSelected: $0) }
+                )
+                .equatable()
+                .draggable(FinderExport(model: model, file: file, item: .chapters))
+            }
 
         case .cuesheet(let fileID, let isSelected):
             MetadataCheckboxRowView(
@@ -204,13 +272,16 @@ public struct FilesListView: View {
             .equatable()
 
         case .tags(let fileID, let isSelected):
-            MetadataCheckboxRowView(
-                title: "Tags",
-                fixedHorizontal: false,
-                isSelected: isSelected,
-                onSetSelected: { model.setTagsSelected(fileID: fileID, isSelected: $0) }
-            )
-            .equatable()
+            if let file = files[fileID] {
+                MetadataCheckboxRowView(
+                    title: "Tags",
+                    fixedHorizontal: false,
+                    isSelected: isSelected,
+                    onSetSelected: { model.setTagsSelected(fileID: fileID, isSelected: $0) }
+                )
+                .equatable()
+                .draggable(FinderExport(model: model, file: file, item: .tags))
+            }
 
         case .attachmentsHeader(let fileID, let count, let isExpanded, let selectionState):
             AttachmentsHeaderRowView(
@@ -227,13 +298,24 @@ public struct FilesListView: View {
             .equatable()
 
         case .attachment(let fileID, let attachmentID, let fileName, let formattedSize, let isSelected):
-            AttachmentRowView(
-                fileName: fileName,
-                formattedSize: formattedSize,
-                isSelected: isSelected,
-                onSetSelected: { model.setAttachmentSelected(fileID: fileID, attachmentID: attachmentID, isSelected: $0) }
-            )
-            .equatable()
+            if let file = files[fileID], let attachment = file.attachments.first(where: { $0.id == attachmentID }) {
+                AttachmentRowView(
+                    fileName: fileName,
+                    formattedSize: formattedSize,
+                    isSelected: isSelected,
+                    onSetSelected: { model.setAttachmentSelected(fileID: fileID, attachmentID: attachmentID, isSelected: $0) }
+                )
+                .equatable()
+                .draggable(FinderExport(model: model, file: file, item: .attachment(attachment)))
+                .contextMenu {
+                    if FontDeduplicator.isFontAttachment(attachment) {
+                        Button("Install Font…", systemImage: "textformat") {
+                            fontRequest = FontRequest(fileID: fileID, attachment: attachment)
+                        }
+                        .disabled(installingFont || !model.isToolsReady || model.isDemoSnapshotMode)
+                    }
+                }
+            }
         }
     }
 
@@ -306,6 +388,7 @@ private struct FileHeaderRowView: View, Equatable {
     let isSelected: Bool
     let multiSelectedCount: Int
     let appearsActive: Bool
+    let canRemove: Bool
     let onToggleExpanded: () -> Void
     let onSingleTap: (Bool, Bool) -> Void
     let onDoubleTap: () -> Void
@@ -323,6 +406,7 @@ private struct FileHeaderRowView: View, Equatable {
             && lhs.isSelected == rhs.isSelected
             && lhs.multiSelectedCount == rhs.multiSelectedCount
             && lhs.appearsActive == rhs.appearsActive
+            && lhs.canRemove == rhs.canRemove
     }
 
     var body: some View {
@@ -376,10 +460,12 @@ private struct FileHeaderRowView: View, Equatable {
                 Button("Remove \(multiSelectedCount) Selected Files", systemImage: "trash", role: .destructive) {
                     onRemoveSelected()
                 }
+                .disabled(!canRemove)
             } else {
                 Button("Remove File", systemImage: "trash", role: .destructive) {
                     onRemoveSingle()
                 }
+                .disabled(!canRemove)
             }
             Button("Reveal in Finder", systemImage: "folder") {
                 onRevealInFinder()
@@ -410,53 +496,42 @@ private struct CopyCommandMenuItem: View {
 }
 
 private struct TrackRowView: View, Equatable {
-    let title: String
-    let isDefault: Bool
-    let isForced: Bool
-    let isSelected: Bool
+    let track: MKVTrack
     let onSetSelected: (Bool) -> Void
 
     nonisolated static func == (lhs: TrackRowView, rhs: TrackRowView) -> Bool {
-        lhs.title == rhs.title
-            && lhs.isDefault == rhs.isDefault
-            && lhs.isForced == rhs.isForced
-            && lhs.isSelected == rhs.isSelected
+        lhs.track == rhs.track
     }
 
     var body: some View {
+        let title = "\(track.type.inviskaLabelPrefix) \(track.typeIndex) · \(track.displayName)"
+        let metadata = TrackDisplay.metadata(track)
         HStack(spacing: 6) {
-            Toggle(
-                isOn: Binding(
-                    get: { isSelected },
-                    set: { onSetSelected($0) }
-                )
-            ) {
-                EmptyView()
+            Toggle(title, isOn: Binding(get: { track.isSelected }, set: { onSetSelected($0) }))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(title)
+                    if track.isDefault { RowFlagBadge(title: "Default") }
+                    if track.isForced { RowFlagBadge(title: "Forced") }
+                    if track.isHearingImpaired { RowFlagBadge(title: "SDH") }
+                    if track.isCommentary { RowFlagBadge(title: "Commentary") }
+                    if track.isOriginal { RowFlagBadge(title: "Original") }
+                }
+                Text([TrackDisplay.language(track), track.codecDisplay, metadata]
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .toggleStyle(.checkbox)
-            .labelsHidden()
-
-            Text(title)
-                .font(.body)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-
-            if isDefault {
-                RowFlagBadge(title: "Default")
-            }
-
-            if isForced {
-                RowFlagBadge(title: "Forced")
-            }
-
+            .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 8)
         }
         .padding(.leading, 24)
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
         .contentShape(Rectangle())
-        .onTapGesture {
-            onSetSelected(!isSelected)
-        }
+        .onTapGesture { onSetSelected(!track.isSelected) }
     }
 }
 

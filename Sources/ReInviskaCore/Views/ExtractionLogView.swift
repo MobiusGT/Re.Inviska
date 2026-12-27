@@ -1,12 +1,65 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// The log presents from the frontmost sheet. Wait for dismissal before retrying,
+/// since the next run may use a different presentation style.
+struct ExtractionLogSheet: ViewModifier {
+    let model: AppViewModel
+    let inClassicSheet: Bool
+    @State private var retryOnDismiss = false
+
+    func body(content: Content) -> some View {
+        let presented = Binding(
+            get: { model.isShowingLogSheet && model.isShowingProgressSheet == inClassicSheet },
+            set: { model.isShowingLogSheet = $0 }
+        )
+        content.sheet(isPresented: presented, onDismiss: {
+            if retryOnDismiss {
+                retryOnDismiss = false
+                model.retryFailedExtractions()
+            }
+        }) {
+            ExtractionLogView(model: model, onRetry: { retryOnDismiss = true })
+                .reInviskaTheme(model)
+        }
+    }
+}
+
+struct SaveLogButton: View {
+    let model: AppViewModel
+    @State private var failure: String?
+
+    var body: some View {
+        Button("Save Log…") {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "Re.Inviska Extraction Log.txt"
+            panel.allowedContentTypes = [.plainText]
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do {
+                try model.saveExtractionLog(to: url)
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+        .disabled(model.logs.isEmpty)
+        .alert("Couldn’t Save Log", isPresented: Binding(
+            get: { failure != nil }, set: { if !$0 { failure = nil } }
+        )) {} message: {
+            Text(failure ?? "")
+        }
+    }
+}
 
 public struct ExtractionLogView: View {
     @Bindable var model: AppViewModel
     @Environment(\.dismiss) private var dismiss
 
-    public init(model: AppViewModel) {
+    private let onRetry: (() -> Void)?
+
+    public init(model: AppViewModel, onRetry: (() -> Void)? = nil) {
         self.model = model
+        self.onRetry = onRetry
     }
 
     public var body: some View {
@@ -19,6 +72,25 @@ public struct ExtractionLogView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+            }
+
+            if !model.missingFontsByFileName.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Missing ASS Fonts", systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.orange)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 3) {
+                            ForEach(model.missingFontsByFileName.keys.sorted(), id: \.self) { file in
+                                Text("\(file) — \(model.missingFontsByFileName[file, default: []].joined(separator: ", "))")
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 64)
+                }
+                .padding(10)
+                .background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 8))
             }
 
             ZStack {
@@ -73,12 +145,21 @@ public struct ExtractionLogView: View {
 
                     CopyCommandButton(command: model.lastExecutedCommand)
 
+                    SaveLogButton(model: model)
+
                     Button("Clear Log") {
                         model.clearLogs()
                     }
                     .disabled(model.logs.isEmpty)
 
                     Spacer()
+
+                    if model.canRetryFailed {
+                        Button("Retry Failed") {
+                            dismiss()
+                            if let onRetry { onRetry() } else { model.retryFailedExtractions() }
+                        }
+                    }
 
                     Button("Done") {
                         dismiss()
@@ -90,7 +171,7 @@ public struct ExtractionLogView: View {
             }
         }
         .padding(20)
-        .frame(width: 680, height: 420)
+        .frame(width: 700, height: 420)
         .noInitialFocus()
         .onExitCommand {
             dismiss()

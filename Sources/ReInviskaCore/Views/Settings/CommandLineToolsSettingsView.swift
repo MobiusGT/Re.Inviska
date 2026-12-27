@@ -20,13 +20,27 @@ public struct CommandLineToolsSettingsView: View {
                 }
 
                 LabeledContent("Installed Version") {
-                    if let installed = model.toolDiscovery.installedVersion {
+                    if let version = model.toolDiscovery.parsedVersion {
+                        Text(verbatim: "v\(version)")
+                            .monospacedDigit()
+                    } else if let installed = model.toolDiscovery.installedVersion {
                         Text("v\(installed)")
                             .monospacedDigit()
                     } else {
-                        Text("Not Found")
+                        Text(model.isToolsReady ? "Unknown" : "Not Found")
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                if let warning = model.toolDiscovery.versionWarning {
+                    Label {
+                        Text(warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    .font(.callout)
                 }
 
                 LabeledContent("Latest Version") {
@@ -60,26 +74,9 @@ public struct CommandLineToolsSettingsView: View {
 
             Section {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Button(primaryInstallButtonTitle) {
-                            model.installOrUpdateOfficialTools()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.installerProgress.isActive || model.isInstallingViaHomebrew)
-
-                        if model.toolInstallState == .installed {
-                            Button("Check for Updates") {
-                                Task { await model.refreshToolStatus(checkLatestOnline: true) }
-                            }
-                            .disabled(model.isCheckingUpdates || model.installerProgress.isActive)
-                        }
-
-                        if model.toolDiscovery.homebrewAvailable {
-                            Button("Install / Update via Homebrew CLI") {
-                                model.installOrUpdateViaHomebrew()
-                            }
-                            .disabled(model.installerProgress.isActive || model.isInstallingViaHomebrew)
-                        }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { installerActions }
+                        VStack(alignment: .leading, spacing: 8) { installerActions }
                     }
 
                     installerProgressView
@@ -88,7 +85,7 @@ public struct CommandLineToolsSettingsView: View {
             } header: {
                 Text("MKVToolNix Installer")
             } footer: {
-                Text("Downloads the verified Apple Silicon DMG from mkvtoolnix.download and installs MKVToolNix.app into Application Support with no Homebrew or admin password required.")
+                Text("Installs the verified Apple Silicon build from mkvtoolnix.download in Application Support. No admin password required.")
             }
 
             Section("Custom Directory Override") {
@@ -118,7 +115,30 @@ public struct CommandLineToolsSettingsView: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .settingsFormStyle()
+    }
+
+    @ViewBuilder
+    private var installerActions: some View {
+        Button(primaryInstallButtonTitle) {
+            model.installOrUpdateOfficialTools()
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(model.installerProgress.isActive || model.isInstallingViaHomebrew)
+
+        if model.toolInstallState == .installed {
+            Button("Check for Updates") {
+                Task { await model.refreshToolStatus(checkLatestOnline: true) }
+            }
+            .disabled(model.isCheckingUpdates || model.installerProgress.isActive)
+        }
+
+        if model.toolDiscovery.homebrewAvailable {
+            Button("Install / Update via Homebrew CLI") {
+                model.installOrUpdateViaHomebrew()
+            }
+            .disabled(model.installerProgress.isActive || model.isInstallingViaHomebrew)
+        }
     }
 
     @ViewBuilder

@@ -12,21 +12,24 @@ public struct SettingsView: View {
     public var body: some View {
         // Keep TabView at the root of the Settings scene so macOS renders native toolbar tabs.
         TabView(selection: $model.selectedSettingsTab) {
-            tabContainer(height: 630) {
-                CommandLineToolsSettingsView(model: model)
+            Tab(
+                SettingsTab.commandLineTools.title,
+                systemImage: SettingsTab.commandLineTools.systemImage,
+                value: SettingsTab.commandLineTools
+            ) {
+                tabContainer(height: 630) {
+                    CommandLineToolsSettingsView(model: model)
+                }
             }
-            .tabItem {
-                Label(SettingsTab.commandLineTools.title, systemImage: SettingsTab.commandLineTools.systemImage)
+            Tab(
+                SettingsTab.preferences.title,
+                systemImage: SettingsTab.preferences.systemImage,
+                value: SettingsTab.preferences
+            ) {
+                tabContainer(height: 680) {
+                    PreferencesSettingsView(model: model, scrollSettingsToBottom: scrollSettingsToBottom)
+                }
             }
-            .tag(SettingsTab.commandLineTools)
-
-            tabContainer(height: 680) {
-                PreferencesSettingsView(model: model, scrollSettingsToBottom: scrollSettingsToBottom)
-            }
-            .tabItem {
-                Label(SettingsTab.preferences.title, systemImage: SettingsTab.preferences.systemImage)
-            }
-            .tag(SettingsTab.preferences)
         }
         .noInitialFocus()
         .onAppear {
@@ -62,6 +65,14 @@ public struct SettingsView: View {
             .background(Color(nsColor: .controlBackgroundColor))
         }
         .frame(width: 600, height: height)
+    }
+}
+
+extension View {
+    func settingsFormStyle() -> some View {
+        formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(Color(nsColor: .controlBackgroundColor))
     }
 }
 

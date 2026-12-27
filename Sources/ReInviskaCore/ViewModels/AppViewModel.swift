@@ -235,7 +235,7 @@ public final class AppViewModel {
         self.isAppActive = isAppActive
         self.sourceFileSizeProvider = sourceFileSizeProvider
 
-        let loadedPrefs = ExtractionPreferences.load(from: userDefaults)
+        let loadedPrefs = Self.loadAppPreferences(from: userDefaults)
         self.preferences = loadedPrefs
         self.activeProgressStyle = loadedPrefs.progressBarStyle
         self.preFlightSummary = ExtractionPreFlightSummary(collisionPolicy: loadedPrefs.existingFileBehavior)
@@ -249,6 +249,16 @@ public final class AppViewModel {
         self.dismissedAppUpdateVersion = userDefaults.string(forKey: UserDefaultsKey.dismissedAppUpdateVersion)
 
         syncMenuState()
+    }
+
+    // Use the brand accent for an unconfigured app. Preserve explicit System selections
+    // and the compatibility defaults used when decoding extraction preferences.
+    private static func loadAppPreferences(from defaults: UserDefaults) -> ExtractionPreferences {
+        var preferences = ExtractionPreferences.load(from: defaults)
+        if defaults.object(forKey: UserDefaultsKey.accentColor) == nil {
+            preferences.accentColor = .teal
+        }
+        return preferences
     }
 
     deinit {

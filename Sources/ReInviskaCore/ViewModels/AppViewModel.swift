@@ -104,6 +104,11 @@ public final class AppViewModel {
     public var isInspectingFiles: Bool = false
     public var pendingInspectionCount: Int = 0
 
+    public private(set) var isEditingTrackProperties = false {
+        didSet { syncMenuState() }
+    }
+    public private(set) var lastPropEditSummary: String?
+
     // Extraction state
     public var isShowingProgressSheet: Bool = false
     public var batchRunState: BatchRunState = .idle {
@@ -163,6 +168,10 @@ public final class AppViewModel {
 
     @ObservationIgnored public let menuState: MenuState
     @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let propEditRunner: MKVPropEditRunner
+    @ObservationIgnored private var activeHeaderEdit: Task<MKVPropEditBatchResult, Never>?
+    @ObservationIgnored private var activeHeaderRefresh: Task<MKVFile, Error>?
+    @ObservationIgnored private var isShuttingDown = false
     @ObservationIgnored private let inspector: MKVMergeInspector
     @ObservationIgnored private let extractor: MKVExtractRunner
     @ObservationIgnored private let discoveryService: ToolDiscoveryService
@@ -204,6 +213,7 @@ public final class AppViewModel {
         userDefaults: UserDefaults = .standard,
         menuState: MenuState = MenuState(),
         inspector: MKVMergeInspector = MKVMergeInspector(),
+        propEditRunner: MKVPropEditRunner = MKVPropEditRunner(),
         extractor: MKVExtractRunner = MKVExtractRunner(),
         discoveryService: ToolDiscoveryService = ToolDiscoveryService(),
         installerService: MKVToolNixInstallerService = MKVToolNixInstallerService(),
@@ -222,6 +232,7 @@ public final class AppViewModel {
         self.userDefaults = userDefaults
         self.menuState = menuState
         self.inspector = inspector
+        self.propEditRunner = propEditRunner
         self.extractor = extractor
         self.discoveryService = discoveryService
         self.installerService = installerService
@@ -273,6 +284,9 @@ public final class AppViewModel {
     /// Cancels all in-flight tasks, terminates active child processes, and detaches any mounted installer DMGs.
     /// Invoked from `NSApplicationDelegate.applicationWillTerminate(_:)`.
     public func shutdownForTermination() {
+        isShuttingDown = true
+        activeHeaderEdit?.cancel()
+        activeHeaderRefresh?.cancel()
         cancelModernAutoDismissTimer()
 
         activeExtractionTask?.cancel()
@@ -312,13 +326,13 @@ public final class AppViewModel {
     }
 
     public var canBeginExtraction: Bool {
-        !isExtracting && isToolsReady && hasAnyCheckedItem
+        !isExtracting && !isEditingTrackProperties && isToolsReady && hasAnyCheckedItem
     }
 
     /// `true` when at least one failed file from the most recent extraction run is still loaded
     /// with checked items and ready to retry.
     public var canRetryFailed: Bool {
-        guard !isExtracting, isToolsReady, !failedFileIDs.isEmpty else { return false }
+        guard !isExtracting, !isEditingTrackProperties, isToolsReady, !failedFileIDs.isEmpty else { return false }
         let failedSet = Set(failedFileIDs)
         return files.contains { file in
             failedSet.contains(file.id)
@@ -1320,6 +1334,103 @@ public final class AppViewModel {
         NSWorkspace.shared.activateFileViewerSelecting([file.url])
     }
 
+    // MARK: - In-place track header editing
+
+    public var canEditTrackProperties: Bool {
+        !isShuttingDown && !isDemoSnapshotMode && !isExtracting && !isEditingTrackProperties
+            && toolDiscovery.mkvpropeditURL != nil
+            && files.contains { $0.tracks.contains(where: \.isSelected) }
+    }
+
+    public func previewTrackPropertyEdits(patch: TrackPropertyEditPatch) -> [FilePropertyEditPlan] {
+        MKVPropEditRunner.buildPlans(files: files, patch: patch, mkvpropeditURL: toolDiscovery.mkvpropeditURL)
+    }
+
+    /// Apply only the immutable preview the user confirmed, including the original tool path.
+    public func applyTrackPropertyEdits(plans: [FilePropertyEditPlan]) async -> MKVPropEditBatchResult {
+        guard canEditTrackProperties, let mergeURL = toolDiscovery.mkvmergeURL,
+              let patch = plans.first?.patch, plans == previewTrackPropertyEdits(patch: patch) else {
+            let message = "Cannot apply these changes. Check the tools and selected tracks, then review the preview again."
+            appendLog(.warning, message)
+            return MKVPropEditBatchResult(results: [], wasCancelled: false, refusal: message)
+        }
+        isEditingTrackProperties = true
+        lastPropEditSummary = nil
+        defer { isEditingTrackProperties = false }
+
+        let extractURL = toolDiscovery.mkvextractURL
+        let inspectionPreferences = preferences
+        // Keep a handle for application termination and forward cancellation from the sheet.
+        let edit = Task { [propEditRunner] in await propEditRunner.run(plans: plans) }
+        activeHeaderEdit = edit
+        var batch = await withTaskCancellationHandler {
+            await edit.value
+        } onCancel: {
+            edit.cancel()
+        }
+        activeHeaderEdit = nil
+        var refreshed: [UUID: MKVFile] = [:]
+        for result in batch.results {
+            if let command = result.executedCommand {
+                lastExecutedCommand = command
+                appendLog(.command, command)
+            }
+            let level: LogLevel = switch result.outcome {
+            case .success: .info
+            case .warning, .cancelled: .warning
+            case .failure: .error
+            }
+            appendLog(level, "mkvpropedit \(result.outcome) — \(result.fileURL.lastPathComponent) \(result.detail)")
+            guard result.succeeded, !isShuttingDown else { continue }
+            do {
+                // Cancelling later edits cannot undo earlier writes. Finish refreshing those files
+                // independently of the caller's cancellation, while still allowing app shutdown.
+                let refresh = Task { [inspector] in
+                    try await inspector.inspectFile(
+                        at: result.fileURL, mkvmergeURL: mergeURL,
+                        mkvextractURL: extractURL, preferences: inspectionPreferences
+                    )
+                }
+                activeHeaderRefresh = refresh
+                defer { activeHeaderRefresh = nil }
+                refreshed[result.fileID] = try await refresh.value
+            } catch {
+                batch.refreshFailureCount += 1
+                appendLog(.error, "Couldn’t refresh \(result.fileURL.lastPathComponent) — \(error.localizedDescription)")
+            }
+        }
+
+        // Merge into the current list after all suspensions. Preserve identity, selection, order
+        // and disclosure, and trigger the existing batch and pre-flight rebuild only once.
+        if !refreshed.isEmpty {
+            files = files.map { current in
+                guard let fresh = refreshed[current.id], fresh.url.path == current.url.standardizedFileURL.path
+                else { return current }
+                let trackIDs = Set(current.selectedTracks.map(\.id))
+                let attachmentIDs = Set(current.selectedAttachments.map(\.id))
+                var updated = current
+                updated.tracks = fresh.tracks.map { track in
+                    var track = track
+                    track.isSelected = trackIDs.contains(track.id)
+                    return track
+                }
+                updated.attachments = fresh.attachments.map { attachment in
+                    var attachment = attachment
+                    attachment.isSelected = attachmentIDs.contains(attachment.id)
+                    return attachment
+                }
+                updated.chaptersCount = fresh.chaptersCount
+                updated.hasTags = fresh.hasTags
+                updated.hasCuesheet = fresh.hasCuesheet
+                updated.rawJSON = fresh.rawJSON
+                return updated
+            }
+        }
+        lastPropEditSummary = batch.summary
+        appendLog(.info, batch.summary)
+        return batch
+    }
+
     // MARK: - Extraction Execution
 
     public func buildExtractionPlans() -> [ExtractionPlan] {
@@ -2009,6 +2120,9 @@ public final class AppViewModel {
         _ item: DragExportItem,
         from fileID: UUID
     ) async throws -> TrackDragExportResult {
+        guard !isEditingTrackProperties else {
+            throw TrackDragExportError.invalidItem("Wait for track header editing to finish.")
+        }
         guard let mkvextractURL = toolDiscovery.mkvextractURL else {
             throw TrackDragExportError.invalidItem("mkvextract is not installed.")
         }

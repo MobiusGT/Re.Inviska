@@ -36,7 +36,34 @@ public struct MKVMergeInspectionOutcome: Sendable {
 public struct MKVMergeInspector: Sendable {
     public static let maxInspectionOutputBytes: Int = 32 * 1024 * 1024
 
-    public init() {}
+    private let identify: @Sendable (URL, String) async throws -> Data
+
+    public init() {
+        identify = Self.identifyFile
+    }
+
+    init(identify: @escaping @Sendable (URL, String) async throws -> Data) {
+        self.identify = identify
+    }
+
+    private static func identifyFile(mkvmergeURL: URL, normalizedPath: String) async throws -> Data {
+        let execution = try await ProcessRunner.runAndCapture(
+            executableURL: mkvmergeURL,
+            arguments: ["-J", normalizedPath],
+            maxCaptureBytes: Self.maxInspectionOutputBytes
+        )
+
+        if execution.exitCode != 0 && execution.stdout.isEmpty {
+            let errText = execution.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw MKVMergeInspectorError.processFailed(
+                file: URL(fileURLWithPath: normalizedPath).lastPathComponent,
+                exitCode: execution.exitCode,
+                details: errText
+            )
+        }
+
+        return execution.stdout
+    }
 
     /// Validates that `url` is a local `file://` URL and normalizes its path to a canonical
     /// absolute path beginning with `/` (preventing leading `-` flag or `@` option-file injection).
@@ -113,7 +140,7 @@ public struct MKVMergeInspector: Sendable {
                 isVisualImpaired: props?.flagVisualImpaired ?? false,
                 isTextDescriptions: props?.flagTextDescriptions ?? false,
                 isEnabled: props?.enabledTrack ?? true,
-                number: props?.number,
+                trackNumber: props?.number,
                 uid: props?.uid,
                 tagNumberOfBytes: props?.tagNumberOfBytes?.value,
                 audioChannels: props?.audioChannels?.value,
@@ -171,23 +198,9 @@ public struct MKVMergeInspector: Sendable {
         let normalizedPath = try Self.normalizedLocalPath(for: fileURL)
         let canonical = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
 
-        let execution = try await ProcessRunner.runAndCapture(
-            executableURL: mkvmergeURL,
-            arguments: ["-J", normalizedPath],
-            maxCaptureBytes: Self.maxInspectionOutputBytes
-        )
-
-        if execution.exitCode != 0 && execution.stdout.isEmpty {
-            let errText = execution.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw MKVMergeInspectorError.processFailed(
-                file: fileURL.lastPathComponent,
-                exitCode: execution.exitCode,
-                details: errText
-            )
-        }
-
+        let data = try await identify(mkvmergeURL, normalizedPath)
         var file = try Self.decodeJSON(
-            execution.stdout,
+            data,
             fileURL: fileURL,
             autoExpand: preferences.autoExpandFiles,
             hasCuesheet: false,

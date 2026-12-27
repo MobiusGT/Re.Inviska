@@ -41,6 +41,7 @@ struct ToolDiscoveryServiceTests {
         ))
         #expect(r1.source == .customDirectory)
         #expect(r1.isReady == true)
+        #expect(r1.mkvpropeditURL == customDir.appendingPathComponent("mkvpropedit"))
 
         // 2. App-managed wins when no custom dir
         let r2 = await service.discover(configuration: ToolDiscoveryConfiguration(
@@ -76,6 +77,8 @@ struct ToolDiscoveryServiceTests {
         #expect(r4.source == .applicationsFolder)
         #expect(r4.mkvmergeURL?.path.contains("MKVToolNix-99.0.app") == true)
         #expect(r4.installedVersion == "99.0")
+        let expectedEditor = newAppBin.appendingPathComponent("mkvpropedit").resolvingSymlinksInPath()
+        #expect(r4.mkvpropeditURL?.resolvingSymlinksInPath() == expectedEditor)
 
         // 5. MacPorts fallback
         let r5 = await service.discover(configuration: ToolDiscoveryConfiguration(
@@ -87,6 +90,29 @@ struct ToolDiscoveryServiceTests {
             homebrewExecutableURL: root.appendingPathComponent("missing-brew")
         ))
         #expect(r5.source == .macPorts)
+    }
+
+    @Test("A custom app bundle can lack mkvpropedit without losing extraction readiness")
+    func optionalEditor() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let bundle = root.appendingPathComponent("Custom.app")
+        let bin = bundle.appendingPathComponent("Contents/MacOS")
+        try createFakeTools(in: bin)
+        let editor = bin.appendingPathComponent("mkvpropedit")
+        let config = ToolDiscoveryConfiguration(
+            customDirectory: bundle, managedBinDirectory: root, homebrewBinDirectory: root,
+            applicationsDirectory: root, macPortsBinDirectory: root, homebrewExecutableURL: root
+        )
+        let service = ToolDiscoveryService { _ in "v99.0" }
+        let complete = await service.discover(configuration: config)
+        #expect(complete.mkvpropeditURL == editor)
+        try fm.removeItem(at: editor)
+        let partial = await service.discover(configuration: config)
+        #expect(partial.mkvpropeditURL == nil)
+        #expect(partial.isReady)
+        #expect(partial.source == .customDirectory)
     }
 
     @Test("Computes tool install states cleanly")
@@ -108,7 +134,7 @@ struct ToolDiscoveryServiceTests {
     private func createFakeTools(in directory: URL) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        for name in ["mkvmerge", "mkvextract"] {
+        for name in ["mkvmerge", "mkvextract", "mkvpropedit"] {
             let file = directory.appendingPathComponent(name)
             try "#!/bin/sh\necho ok\n".write(to: file, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)

@@ -2229,3 +2229,157 @@ extension AppViewModelTests {
         }
     }
 }
+
+@MainActor
+@Suite("Track header editing")
+struct TrackPropertyViewModelTests {
+    private let tool = URL(fileURLWithPath: "/usr/bin/true")
+
+    private var tools: ToolDiscoveryResult {
+        ToolDiscoveryResult(
+            mkvmergeURL: tool, mkvextractURL: tool, mkvpropeditURL: tool,
+            source: .customDirectory, installedVersion: "99.0"
+        )
+    }
+
+    private func source(_ url: URL) -> MKVFile {
+        MKVFile(
+            url: url, tracks: [
+                MKVTrack(
+                    id: 0, type: .audio, typeIndex: 1, codec: "Opus", codecID: "A_OPUS",
+                    language: "eng", trackNumber: 7, tagNumberOfBytes: 500, isSelected: true
+                )
+            ],
+            chaptersCount: 1, hasTags: true, hasCuesheet: true,
+            attachments: [MKVAttachment(id: 9, fileName: "font.ttf", size: 256, isSelected: true)],
+            extractChapters: true, extractCuesheet: true, extractTags: true,
+            isExpanded: false, isAttachmentsExpanded: true
+        )
+    }
+
+    @Test("Editing needs checked tracks and mkvpropedit, and refuses extraction and stale previews")
+    func headerEligibility() async throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let model = AppViewModel(userDefaults: scratch.defaults)
+        let file = source(URL(fileURLWithPath: "/sample.mkv"))
+        model.files = [file]
+        #expect(!model.canEditTrackProperties)
+        model.toolDiscovery = tools
+        #expect(model.canEditTrackProperties)
+        let plans = model.previewTrackPropertyEdits(patch: .init(language: "jpn"))
+        #expect(plans.changedTrackCount == 1)
+        #expect(plans.first?.tracks.first?.selector == "track:@7")
+        #expect(model.files == [file])
+        #expect(model.logs.isEmpty)
+        #expect(model.previewTrackPropertyEdits(patch: .init(language: "eng")).isEmpty)
+
+        model.batchRunState = .running
+        #expect(!model.canEditTrackProperties)
+        let busy = await model.applyTrackPropertyEdits(plans: plans)
+        #expect(busy.refusal != nil && busy.results.isEmpty)
+        model.batchRunState = .idle
+        model.setTrackSelected(fileID: file.id, trackID: 0, isSelected: false)
+        #expect(!model.canEditTrackProperties)
+        model.files.append(source(URL(fileURLWithPath: "/other.mkv")))
+        #expect(model.canEditTrackProperties)
+        let stale = await model.applyTrackPropertyEdits(plans: plans)
+        #expect(stale.refusal != nil && stale.results.isEmpty)
+        #expect(model.lastExecutedCommand == nil)
+    }
+
+    @Test("Re-inspection preserves selections by ID and refreshes batch rows and pre-flight once")
+    func headerRefresh() async throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mkv")
+        try Data().write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = source(url)
+        let (started, signal) = AsyncStream.makeStream(of: Void.self)
+        let (resume, release) = AsyncStream.makeStream(of: Void.self)
+        let runner = MKVPropEditRunner { _, arguments in
+            #expect(arguments == [url.standardizedFileURL.path, "--edit", "track:@7", "--set", "language=jpn"])
+            signal.yield()
+            signal.finish()
+            for await _ in resume { break }
+            return (0, false, "Done", "")
+        }
+        let inspector = MKVMergeInspector { _, path in
+            #expect(path == url.standardizedFileURL.path)
+            return Data("""
+            {
+              "tracks": [
+                {"id": 1, "type": "video"},
+                {"id": 0, "type": "audio", "properties": {
+                  "number": 7, "language": "jpn", "codec_id": "A_OPUS", "tag_number_of_bytes": 1000
+                }}
+              ],
+              "chapters": [{"num_entries": 2}],
+              "global_tags": [{"num_entries": 1}],
+              "attachments": [{"id": 8, "file_name": "other.ttf"}, {"id": 9, "file_name": "font.ttf", "size": 256}]
+            }
+            """.utf8)
+        }
+        let model = AppViewModel(userDefaults: scratch.defaults, inspector: inspector, propEditRunner: runner)
+        model.toolDiscovery = tools
+        model.files = [file]
+        model.selectedFileIDs = [file.id]
+        let before = model.preFlightSummary.estimatedBytes
+        let mutations = model.filesMutationCount
+        let plans = model.previewTrackPropertyEdits(patch: .init(language: "jpn"))
+        let work = Task {
+            defer { signal.finish() }
+            return await model.applyTrackPropertyEdits(plans: plans)
+        }
+        for await _ in started { break }
+        #expect(model.isEditingTrackProperties)
+        #expect(!model.canEditTrackProperties)
+        #expect(!model.canBeginExtraction)
+        let duplicate = await model.applyTrackPropertyEdits(plans: plans)
+        #expect(duplicate.refusal != nil)
+        release.finish()
+        let result = await work.value
+        #expect(result.successCount == 1)
+        #expect(result.refreshFailureCount == 0)
+        #expect(!model.isEditingTrackProperties)
+        #expect(model.lastPropEditSummary == result.summary)
+        #expect(model.logs.contains { $0.message == plans.first?.shellEscapedCommand })
+        #expect(model.logs.contains { $0.message.contains("Done") })
+        #expect(model.filesMutationCount == mutations + 1)
+        let updated = try #require(model.files.first)
+        #expect(updated.id == file.id)
+        #expect(model.selectedFileIDs == [file.id])
+        #expect(updated.selectedTracks.map(\.id) == [0])
+        #expect(updated.selectedAttachments.map(\.id) == [9])
+        #expect(updated.extractChapters && updated.extractCuesheet && updated.extractTags)
+        #expect(!updated.isExpanded && updated.isAttachmentsExpanded)
+        #expect(updated.chaptersCount == 2)
+        #expect(model.batchLanguageFlagItems.map(\.title).contains("Audio: jpn"))
+        #expect(!model.batchLanguageFlagItems.map(\.title).contains("Audio: eng"))
+        #expect(model.preFlightSummary.estimatedBytes == before + 500)
+        #expect(model.previewTrackPropertyEdits(patch: .init(language: "jpn")).isEmpty)
+    }
+
+    @Test("Re-inspection failures are reported separately from successful writes")
+    func headerRefreshFailure() async throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mkv")
+        try Data().write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = AppViewModel(
+            userDefaults: scratch.defaults,
+            inspector: MKVMergeInspector { _, _ in throw CocoaError(.fileReadCorruptFile) },
+            propEditRunner: MKVPropEditRunner { _, _ in (0, false, "", "") }
+        )
+        model.toolDiscovery = tools
+        let file = source(url)
+        model.files = [file]
+        let plans = model.previewTrackPropertyEdits(patch: .init(isForced: true))
+        let batch = await model.applyTrackPropertyEdits(plans: plans)
+        #expect(batch.successCount == 1 && batch.refreshFailureCount == 1)
+        #expect(model.files == [file])
+        #expect(model.logs.contains { $0.message.contains("Couldn’t refresh") })
+    }
+}

@@ -51,6 +51,7 @@ public struct MKVToolNixVersion: Equatable, Hashable, Comparable, Sendable, Cust
 public struct ToolDiscoveryResult: Equatable, Sendable {
     public let mkvmergeURL: URL?
     public let mkvextractURL: URL?
+    public let mkvpropeditURL: URL?
     public let source: ToolSource
     public let installedVersion: String?
     public let parsedVersion: MKVToolNixVersion?
@@ -63,6 +64,7 @@ public struct ToolDiscoveryResult: Equatable, Sendable {
     public init(
         mkvmergeURL: URL?,
         mkvextractURL: URL?,
+        mkvpropeditURL: URL? = nil,
         source: ToolSource,
         installedVersion: String?,
         mkvmergeVersionLine: String? = nil,
@@ -90,6 +92,7 @@ public struct ToolDiscoveryResult: Equatable, Sendable {
 
         self.mkvmergeURL = mkvmergeURL
         self.mkvextractURL = mkvextractURL
+        self.mkvpropeditURL = mkvpropeditURL
         self.source = source
         self.installedVersion = installedVersion
         self.parsedVersion = resolvedVersion

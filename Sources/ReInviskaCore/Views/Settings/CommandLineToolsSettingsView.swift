@@ -70,6 +70,15 @@ public struct CommandLineToolsSettingsView: View {
                 LabeledContent("mkvextract") {
                     binaryPathLabel(model.toolDiscovery.mkvextractURL)
                 }
+
+                LabeledContent("mkvpropedit") {
+                    if let url = model.toolDiscovery.mkvpropeditURL {
+                        binaryPathLabel(url)
+                    } else {
+                        Text("Not found · Optional for header editing")
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             Section {

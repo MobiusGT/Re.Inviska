@@ -115,6 +115,8 @@ struct MKVMergeInspectorTests {
         #expect(file.attachments[0].fileName == "Roboto-Regular.ttf")
         #expect(file.attachments[1].fileName == "cover.jpg")
         #expect(file.tracks.count == 4)
+        #expect(file.tracks.map(\.trackNumber) == [1, 2, 3, 4])
+        #expect(file.tracks.map(\.number) == file.tracks.map(\.trackNumber))
         #expect(!file.rawJSON.isEmpty)
 
         // Check per-type 1-based indexing and exact Inviska v11 row formatting

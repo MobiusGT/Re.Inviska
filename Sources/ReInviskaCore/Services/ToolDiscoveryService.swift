@@ -151,7 +151,7 @@ public struct ToolDiscoveryService: Sendable {
         return (effectiveVersion, supported, warning)
     }
 
-    /// Discovers `mkvmerge` and `mkvextract` following exact Re:Inviska priority order:
+    /// Discovers `mkvmerge`, `mkvextract` and optional `mkvpropedit` following exact Re:Inviska priority order:
     /// 1. Custom user directory
     /// 2. App-managed official install (`~/Library/Application Support/ReInviska/MKVToolNix.app/Contents/MacOS`)
     /// 3. Apple Silicon Homebrew (`/opt/homebrew/bin`)
@@ -162,6 +162,15 @@ public struct ToolDiscoveryService: Sendable {
         let homebrewAvailable = fm.isExecutableFile(atPath: configuration.homebrewExecutableURL.path)
 
         let candidates = Self.candidateDirectories(configuration: configuration)
+
+        // Header editing is optional and must never change the chosen extraction pair.
+        let propEditURL = candidates.lazy.map {
+            $0.directory.appendingPathComponent("mkvpropedit", isDirectory: false)
+        }.first {
+            var directory: ObjCBool = false
+            return fm.fileExists(atPath: $0.path, isDirectory: &directory)
+                && !directory.boolValue && fm.isExecutableFile(atPath: $0.path)
+        }
 
         // Prefer the highest-priority directory that contains BOTH mkvmerge and mkvextract.
         for candidate in candidates {
@@ -181,6 +190,7 @@ public struct ToolDiscoveryService: Sendable {
                 return ToolDiscoveryResult(
                     mkvmergeURL: mergeURL,
                     mkvextractURL: extractURL,
+                    mkvpropeditURL: propEditURL,
                     source: candidate.source,
                     installedVersion: version,
                     mkvmergeVersionLine: mergeLine,
@@ -230,6 +240,7 @@ public struct ToolDiscoveryService: Sendable {
         return ToolDiscoveryResult(
             mkvmergeURL: foundMerge?.url,
             mkvextractURL: foundExtract?.url,
+            mkvpropeditURL: propEditURL,
             source: foundMerge?.source ?? foundExtract?.source ?? .notFound,
             installedVersion: version,
             mkvmergeVersionLine: mergeLine,

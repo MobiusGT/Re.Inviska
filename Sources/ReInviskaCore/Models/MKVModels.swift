@@ -55,7 +55,9 @@ public struct MKVTrack: Identifiable, Equatable, Hashable, Sendable {
     public let isTextDescriptions: Bool
     public let isEnabled: Bool
 
-    public let number: Int?
+    /// Matroska TrackNumber, distinct from mkvmerge's zero-based track ID.
+    public let trackNumber: Int?
+    public var number: Int? { trackNumber }
     public let uid: UInt64?
 
     // Rich mkvmerge -J track metadata (optional; nil when absent)
@@ -89,6 +91,7 @@ public struct MKVTrack: Identifiable, Equatable, Hashable, Sendable {
         isTextDescriptions: Bool = false,
         isEnabled: Bool = true,
         number: Int? = nil,
+        trackNumber: Int? = nil,
         uid: UInt64? = nil,
         tagNumberOfBytes: Int64? = nil,
         audioChannels: Int? = nil,
@@ -117,7 +120,7 @@ public struct MKVTrack: Identifiable, Equatable, Hashable, Sendable {
         self.isVisualImpaired = isVisualImpaired
         self.isTextDescriptions = isTextDescriptions
         self.isEnabled = isEnabled
-        self.number = number
+        self.trackNumber = trackNumber ?? number
         self.uid = uid
         self.tagNumberOfBytes = tagNumberOfBytes
         self.audioChannels = audioChannels

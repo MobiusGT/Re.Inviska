@@ -277,6 +277,29 @@ struct MKVExtractRunnerTests {
 
         let extractedSRT = try String(contentsOf: outDir.appendingPathComponent("Demo_track0.eng.srt"), encoding: .utf8)
         #expect(extractedSRT.contains("Hello Re:Inviska"))
+
+        // Reuse this synthetic source after extraction. Keep live processes away from the
+        // process-wide cancellation test and leave the parallel header runner suite hermetic.
+        if let editor = discovery.mkvpropeditURL {
+            let plans = MKVPropEditRunner.buildPlans(
+                files: [inspected], selectedTrackIDsByFile: [inspected.id: [selectedTrack.id]],
+                patch: .init(language: "zh-TW", isDefault: false, nameChange: .clear, isForced: false),
+                mkvpropeditURL: editor
+            )
+            let edits = await MKVPropEditRunner().run(plans: plans)
+            try #require(edits.successCount == 1)
+            let changed = try await inspector.inspectFile(
+                at: mkvURL, mkvmergeURL: mkvmergeURL, mkvextractURL: nil, preferences: prefs
+            )
+            let track = try #require(changed.tracks.first)
+            #expect(track.languageIETF == "zh-TW")
+            #expect(track.language == "chi")
+            #expect(track.trackName == nil)
+            #expect(!track.isDefault && !track.isForced)
+            #expect(changed.attachments == inspected.attachments)
+            #expect(changed.chaptersCount == inspected.chaptersCount)
+            #expect(changed.hasTags == inspected.hasTags)
+        }
     }
 
     @Test("Enforces Overwrite, Skip, and Auto-rename collision policies cleanly")

@@ -6,6 +6,8 @@ public struct MainWindowView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var showsHeaderEditor = false
+    @State private var showLogAfterEditing = false
     @State private var clickExclusions = NSHashTable<NSView>.weakObjects()
     private let tint = ChromeTint()
 
@@ -58,6 +60,15 @@ public struct MainWindowView: View {
                 .interactiveDismissDisabled(model.isExtracting)
                 .reInviskaTheme(model)
         }
+        .sheet(isPresented: $showsHeaderEditor, onDismiss: {
+            if showLogAfterEditing {
+                showLogAfterEditing = false
+                model.isShowingLogSheet = true
+            }
+        }) {
+            TrackPropertyEditorSheet(model: model) { showLogAfterEditing = true }
+                .reInviskaTheme(model)
+        }
         .sheet(item: $model.jsonInspectorFile) { file in
             JSONInspectorSheet(file: file) {
                 try await model.loadJSONForInspector(file: file)
@@ -90,6 +101,9 @@ public struct MainWindowView: View {
         }
         ToolbarSpacer(.fixed, placement: .primaryAction)
         ToolbarItemGroup(placement: .primaryAction) {
+            Button("Edit Track Headers…", systemImage: "square.and.pencil") { showsHeaderEditor = true }
+                .disabled(!model.canEditTrackProperties)
+                .help(headerEditorHelp)
             Button("Set Output…", systemImage: "folder.badge.gearshape") { model.presentOutputDirectoryPanel() }
                 .help("Choose Output Directory (⇧⌘O)")
         }
@@ -102,6 +116,14 @@ public struct MainWindowView: View {
                 .background { TrayClickRegion(exclusions: clickExclusions) }
                 .help("Settings (⌘,)")
         }
+    }
+
+    private var headerEditorHelp: String {
+        if model.toolDiscovery.mkvpropeditURL == nil { return "Install mkvpropedit to edit track headers." }
+        if model.isExtracting { return "Wait for extraction to finish." }
+        if model.isEditingTrackProperties { return "Updating track headers…" }
+        if !model.canEditTrackProperties { return "Check one or more tracks to edit their headers." }
+        return "Preview changes to checked tracks before editing source files in place."
     }
 
     private var extractionBar: some View {

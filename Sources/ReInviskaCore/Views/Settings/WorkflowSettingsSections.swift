@@ -4,20 +4,20 @@ struct WorkflowSettingsSections: View {
     @Bindable var model: AppViewModel
 
     var body: some View {
-        Section("Files & Inspection") {
-            Toggle("Expand files to show tracks", isOn: $model.preferences.autoExpandFiles)
-            Toggle("Detect tags and cuesheets when adding files", isOn: $model.preferences.detectTagsAndCuesheets)
-            Toggle("Remember output directory", isOn: $model.preferences.rememberOutputDirectory)
-            Toggle("Restore file list at relaunch", isOn: $model.preferences.restoreFileListAtRelaunch)
+        Section(localized("Files & Inspection")) {
+            Toggle(localized("Expand files to show tracks"), isOn: $model.preferences.autoExpandFiles)
+            Toggle(localized("Detect tags and cuesheets when adding files"), isOn: $model.preferences.detectTagsAndCuesheets)
+            Toggle(localized("Remember output directory"), isOn: $model.preferences.rememberOutputDirectory)
+            Toggle(localized("Restore file list at relaunch"), isOn: $model.preferences.restoreFileListAtRelaunch)
         }
         .controlSize(.mini)
 
-        Section("Workflow") {
+        Section(localized("Workflow")) {
             Toggle(isOn: $model.preferences.allowConcurrentSSDExtraction) {
-                Text("Extract up to 2 files concurrently on internal SSDs")
+                Text(localized("Extract up to 2 files concurrently on internal SSDs"))
                 Text("External drives, hard disks and network volumes stay at one file at a time.")
             }
-            Toggle("Send completion notification in background", isOn: $model.preferences.sendCompletionNotification)
+            Toggle(localized("Send completion notification in background"), isOn: $model.preferences.sendCompletionNotification)
         }
         .controlSize(.mini)
 
@@ -31,16 +31,16 @@ private struct SelectionPresetsSection: View {
 
     var body: some View {
         let presets = model.preferences.savedSelectionPresets
-        Section("Selection Presets") {
+        Section(localized("Selection Presets")) {
             if presets.isEmpty {
                 Text("Create a preset from the Presets menu in the main window.")
                     .foregroundStyle(.secondary)
             } else {
-                Picker("Auto-Apply to New Files", selection: Binding(
+                Picker(localized("Auto-Apply to New Files"), selection: Binding(
                     get: { model.activeAutoApplySelectionPreset?.id },
                     set: model.setAutoApplySelectionPreset
                 )) {
-                    Text("None").tag(nil as UUID?)
+                    Text(localized("None")).tag(nil as UUID?)
                     ForEach(presets) { preset in
                         Text(preset.name).tag(preset.id)
                     }

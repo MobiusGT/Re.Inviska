@@ -4,23 +4,23 @@ struct ExtractionSettingsSections: View {
     @Binding var preferences: ExtractionPreferences
 
     var body: some View {
-        Section("Extraction Output") {
-            Picker("If a file already exists", selection: $preferences.existingFileBehavior) {
+        Section(localized("Extraction Output")) {
+            Picker(localized("If a file already exists"), selection: $preferences.existingFileBehavior) {
                 ForEach(ExistingFileBehavior.allCases) { behavior in
                     Text(behavior.displayName).tag(behavior)
                 }
             }
-            Toggle("Create a subfolder for each source file", isOn: $preferences.createSubfolderPerFile)
+            Toggle(localized("Create a subfolder for each source file"), isOn: $preferences.createSubfolderPerFile)
                 .controlSize(.mini)
             Toggle(isOn: $preferences.wrapRawStreamsInPlayableContainer) {
-                Text("Wrap raw streams in playable containers (.m4a / .mp4)")
+                Text(localized("Wrap raw streams in playable containers (.m4a / .mp4)"))
                 Text("AAC/ALAC → .m4a and H.264/HEVC → .mp4 without re-encoding. Other codecs stay unchanged.")
             }
             .controlSize(.mini)
         }
 
         Section {
-            Picker("Chapter Export Format", selection: $preferences.chapterOutput) {
+            Picker(localized("Chapter Export Format"), selection: $preferences.chapterOutput) {
                 Text("XML").tag(ChapterOutput.export(.xml))
                 Text("FFmpeg ffmetadata").tag(ChapterOutput.export(.ffmetadata))
                 Text("YouTube Timestamps").tag(ChapterOutput.export(.youtubeTimestamps))
@@ -28,24 +28,24 @@ struct ExtractionSettingsSections: View {
                 Text("CUE Sheet").tag(ChapterOutput.export(.cue))
                 Text("OGM Simple (.txt)").tag(ChapterOutput.ogmSimple)
             }
-            Picker("Text Subtitle Conversion", selection: $preferences.subtitleConversionFormat) {
+            Picker(localized("Text Subtitle Conversion"), selection: $preferences.subtitleConversionFormat) {
                 Text("Original").tag(SubtitleConversionFormat.original)
                 Text("SRT").tag(SubtitleConversionFormat.srt)
                 Text("WebVTT").tag(SubtitleConversionFormat.webVTT)
             }
         } header: {
-            Text("Chapters & Subtitles")
+            Text(localized("Chapters & Subtitles"))
         } footer: {
             Text("Bitmap subtitles (PGS and VobSub) are never converted.")
         }
 
-        Section("Fonts & Attachments") {
-            Toggle("Save attachments in a Fonts subfolder", isOn: $preferences.extractAttachmentsToFontsFolder)
+        Section(localized("Fonts & Attachments")) {
+            Toggle(localized("Save attachments in a Fonts subfolder"), isOn: $preferences.extractAttachmentsToFontsFolder)
             Toggle(isOn: $preferences.deduplicateBatchFonts) {
-                Text("Deduplicate fonts across batch (SHA-256)")
+                Text(localized("Deduplicate fonts across batch (SHA-256)"))
                 Text("Saves one copy of each font in a shared Fonts/ folder.")
             }
-            Toggle("Check for missing ASS fonts", isOn: $preferences.checkMissingASSFonts)
+            Toggle(localized("Check for missing ASS fonts"), isOn: $preferences.checkMissingASSFonts)
         }
         .controlSize(.mini)
     }

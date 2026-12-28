@@ -17,7 +17,7 @@ public struct SettingsView: View {
                 systemImage: SettingsTab.commandLineTools.systemImage,
                 value: SettingsTab.commandLineTools
             ) {
-                tabContainer(height: 630) {
+                tabContainer(height: 710) {
                     CommandLineToolsSettingsView(model: model)
                 }
             }
@@ -26,7 +26,7 @@ public struct SettingsView: View {
                 systemImage: SettingsTab.preferences.systemImage,
                 value: SettingsTab.preferences
             ) {
-                tabContainer(height: 680) {
+                tabContainer(height: 742) {
                     PreferencesSettingsView(model: model, scrollSettingsToBottom: scrollSettingsToBottom)
                 }
             }
@@ -64,7 +64,8 @@ public struct SettingsView: View {
             .padding(.vertical, 8)
             .background(Color(nsColor: .controlBackgroundColor))
         }
-        .frame(width: 600, height: height)
+        // Leave room for the native tab toolbar on smaller displays.
+        .frame(width: 600, height: min(height, (NSScreen.main?.visibleFrame.height ?? 900) - 100))
     }
 }
 

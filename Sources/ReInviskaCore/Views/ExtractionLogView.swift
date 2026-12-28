@@ -31,7 +31,7 @@ struct SaveLogButton: View {
     @State private var failure: String?
 
     var body: some View {
-        Button("Save Log…") {
+        Button(localized("Save Log…")) {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "Re.Inviska Extraction Log.txt"
             panel.allowedContentTypes = [.plainText]
@@ -43,7 +43,7 @@ struct SaveLogButton: View {
             }
         }
         .disabled(model.logs.isEmpty)
-        .alert("Couldn’t Save Log", isPresented: Binding(
+        .alert(localized("Couldn’t Save Log"), isPresented: Binding(
             get: { failure != nil }, set: { if !$0 { failure = nil } }
         )) {} message: {
             Text(failure ?? "")
@@ -65,7 +65,7 @@ public struct ExtractionLogView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Extraction Log & mkvmerge Output")
+                Text(localized("Extraction Log & mkvmerge Output"))
                     .font(.headline)
                 Spacer()
                 Text("\(model.logs.count) entries")
@@ -76,7 +76,7 @@ public struct ExtractionLogView: View {
 
             if !model.missingFontsByFileName.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label("Missing ASS Fonts", systemImage: "exclamationmark.triangle.fill")
+                    Label(localized("Missing ASS Fonts"), systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline.bold())
                         .foregroundStyle(.orange)
                     ScrollView {
@@ -104,10 +104,11 @@ public struct ExtractionLogView: View {
                     )
                 } else {
                     ScrollViewReader { proxy in
-                        ScrollView([.vertical, .horizontal]) {
+                        ScrollView {
                             LazyVStack(alignment: .leading, spacing: 4) {
                                 ForEach(model.logs) { entry in
-                                    Text(format(entry))
+                                    Text(verbatim: format(entry))
+                                        .fixedSize(horizontal: false, vertical: true)
                                         .font(.system(size: 11.5, design: .monospaced))
                                         .foregroundStyle(color(for: entry.level))
                                         .textSelection(.enabled)
@@ -115,16 +116,17 @@ public struct ExtractionLogView: View {
                                 }
                             }
                             .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         }
+                        .defaultScrollAnchor(.topLeading, for: .alignment)
                         .onAppear {
                             if let lastID = model.logs.last?.id {
-                                proxy.scrollTo(lastID, anchor: .bottom)
+                                proxy.scrollTo(lastID)
                             }
                         }
                         .onChange(of: model.logs.count) { _, _ in
                             if let lastID = model.logs.last?.id {
-                                proxy.scrollTo(lastID, anchor: .bottom)
+                                proxy.scrollTo(lastID)
                             }
                         }
                     }
@@ -138,7 +140,7 @@ public struct ExtractionLogView: View {
 
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    Button("Copy All") {
+                    Button(localized("Copy All")) {
                         Pasteboard.copy(model.logs.map(format).joined(separator: "\n"))
                     }
                     .disabled(model.logs.isEmpty)
@@ -147,7 +149,7 @@ public struct ExtractionLogView: View {
 
                     SaveLogButton(model: model)
 
-                    Button("Clear Log") {
+                    Button(localized("Clear Log")) {
                         model.clearLogs()
                     }
                     .disabled(model.logs.isEmpty)
@@ -155,19 +157,21 @@ public struct ExtractionLogView: View {
                     Spacer()
 
                     if model.canRetryFailed {
-                        Button("Retry Failed") {
+                        Button(localized("Retry Failed")) {
                             dismiss()
                             if let onRetry { onRetry() } else { model.retryFailedExtractions() }
                         }
                     }
 
-                    Button("Done") {
+                    Button(localized("Done")) {
                         dismiss()
                     }
                     .buttonStyle(.glassProminent)
+                    .tint(model.preferences.accentColor.tintColor)
                     .keyboardShortcut(.defaultAction)
                 }
                 .buttonStyle(.glass)
+                .tint(nil)
             }
         }
         .padding(20)
@@ -215,7 +219,7 @@ enum Pasteboard {
 }
 
 /// Copies a shell-escaped `mkvextract` command (display/clipboard only, never executed) and shows
-/// "Copied" for about 1.5 s. Disabled while `command` is `nil`.
+/// “Copied” for about 1.5 s. Disabled while `command` is `nil`.
 struct CopyCommandButton: View {
     let command: String?
     @State private var copyCount = 0
@@ -231,9 +235,9 @@ struct CopyCommandButton: View {
         } label: {
             // The hidden widest label keeps the button from resizing when its title flips.
             ZStack {
-                Label("Copy Command", systemImage: "doc.on.doc").hidden()
+                Label(localized("Copy Command"), systemImage: "doc.on.doc").hidden()
                 Label(
-                    isShowingConfirmation ? "Copied" : "Copy Command",
+                    isShowingConfirmation ? localized("Copied") : localized("Copy Command"),
                     systemImage: isShowingConfirmation ? "checkmark" : "doc.on.doc"
                 )
                 .contentTransition(.symbolEffect(.replace))

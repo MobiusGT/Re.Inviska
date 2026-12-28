@@ -33,10 +33,10 @@ struct TrackPropertyEditorSheet: View {
         let plans = work == nil ? model.previewTrackPropertyEdits(patch: patch) : pending
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Edit Track Headers").font(.title2.bold())
+                Text(localized("Edit Track Headers")).font(.title2.bold())
                 fields
                 Label {
-                    Text("mkvpropedit changes the source files in place. It creates no copies or backups.")
+                    Text(localized("mkvpropedit changes the source files in place. It creates no copies or backups."))
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 }
@@ -55,17 +55,17 @@ struct TrackPropertyEditorSheet: View {
             Divider()
             footer(plans)
         }
-        .frame(width: 680, height: 580)
+        .frame(width: 720, height: 580)
         .noInitialFocus()
         .interactiveDismissDisabled(work != nil)
-        .alert("Apply changes in place?", isPresented: $awaitingConfirmation, presenting: pending) { confirmed in
-            Button("Apply Changes In Place", role: .destructive) {
+        .alert(localized("Apply changes in place?"), isPresented: $awaitingConfirmation, presenting: pending) { confirmed in
+            Button(localized("Apply Changes In Place"), role: .destructive) {
                 work = Task {
                     completion = await model.applyTrackPropertyEdits(plans: confirmed)
                     work = nil
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button(localized("Cancel"), role: .cancel) {}
         } message: { confirmed in
             Text("This will update \(confirmed.countDescription) in place. No backup will be created. This cannot be undone.")
         }
@@ -74,14 +74,16 @@ struct TrackPropertyEditorSheet: View {
     private var fields: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
             GridRow {
-                Text("Language")
+                Text(localized("Language"))
                 HStack {
-                    Toggle("Change", isOn: $editLanguage)
-                    TextField("Language code", text: $language, prompt: Text("eng or zh-TW"))
+                    Toggle(localized("Change"), isOn: $editLanguage)
+                        .toggleStyle(.checkbox)
+                        .fixedSize()
+                    TextField(localized("Language code"), text: $language, prompt: Text("eng or zh-TW"))
                         .labelsHidden()
-                        .frame(width: 120)
+                        .frame(width: 104)
                         .disabled(!editLanguage)
-                    Menu("Common Codes") {
+                    Menu(localized("Common Codes")) {
                         ForEach(["eng", "jpn", "spa", "fre", "ger", "zho", "ita", "kor", "por", "und"], id: \.self) { code in
                             Button("\(code) — \(languageName(code))") {
                                 language = code
@@ -90,21 +92,24 @@ struct TrackPropertyEditorSheet: View {
                         }
                     }
                     .fixedSize()
-                    if let code = patch.language {
-                        Text(languageName(code)).foregroundStyle(.secondary).lineLimit(1)
-                    }
+                    Text(languageName(language))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             GridRow {
-                Text("Default")
-                FlagPicker(flag: "Default", value: $defaultFlag)
+                Text(localized("Default"))
+                FlagPicker(flag: localized("Default"), value: $defaultFlag)
             }
             GridRow {
-                Text("Track Name")
-                Picker("Track Name", selection: $nameAction) {
-                    Text("Unchanged").tag(NameAction.unchanged)
-                    Text("Set Name").tag(NameAction.set)
-                    Text("Clear Name").tag(NameAction.clear)
+                Text(localized("Track Name"))
+                Picker(localized("Track Name"), selection: $nameAction) {
+                    Text(localized("Unchanged")).tag(NameAction.unchanged)
+                    Text(localized("Set Name")).tag(NameAction.set)
+                    Text(localized("Clear Name")).tag(NameAction.clear)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -112,12 +117,12 @@ struct TrackPropertyEditorSheet: View {
             if nameAction == .set {
                 GridRow {
                     Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
-                    TextField("New track name", text: $name).labelsHidden()
+                    TextField(localized("New track name"), text: $name).labelsHidden()
                 }
             }
             GridRow {
-                Text("Forced")
-                FlagPicker(flag: "Forced", value: $forcedFlag)
+                Text(localized("Forced"))
+                FlagPicker(flag: localized("Forced"), value: $forcedFlag)
             }
         }
         .textFieldStyle(.roundedBorder)
@@ -147,34 +152,36 @@ struct TrackPropertyEditorSheet: View {
             HStack(spacing: 12) {
                 if let work {
                     ProgressView().controlSize(.small)
-                    Text("Updating track headers…")
+                    Text(localized("Updating track headers…"))
                     Spacer()
-                    Button("Cancel", role: .cancel) { work.cancel() }
+                    Button(localized("Cancel"), role: .cancel) { work.cancel() }
                         .buttonStyle(.glass)
                 } else if completion != nil {
-                    Button("View Log") {
+                    Button(localized("View Log")) {
                         showLog()
                         dismiss()
                     }
                     .buttonStyle(.glass)
                     Spacer()
-                    Button("Close") { dismiss() }
+                    Button(localized("Close")) { dismiss() }
                         .keyboardShortcut(.cancelAction)
                         .buttonStyle(.glassProminent)
+                        .tint(model.preferences.accentColor.tintColor)
                 } else {
                     Spacer()
-                    Button("Cancel", role: .cancel) { dismiss() }
+                    Button(localized("Cancel"), role: .cancel) { dismiss() }
                         .keyboardShortcut(.cancelAction)
                         .buttonStyle(.glass)
-                    Button("Apply Changes In Place…") {
+                    Button(localized("Apply Changes In Place…")) {
                         pending = plans
                         awaitingConfirmation = true
                     }
                     .buttonStyle(.glassProminent)
+                    .tint(model.preferences.accentColor.tintColor)
                     .disabled(plans.isEmpty || !model.canEditTrackProperties)
                 }
             }
-            .tint(model.preferences.accentColor.tintColor)
+            .tint(nil)
             .padding(16)
         }
     }
@@ -186,9 +193,9 @@ private struct FlagPicker: View {
 
     var body: some View {
         Picker(flag, selection: $value) {
-            Text("Unchanged").tag(nil as Bool?)
-            Text("Set \(flag)").tag(true)
-            Text("Clear \(flag)").tag(false)
+            Text(localized("Unchanged")).tag(nil as Bool?)
+            Text(localized("Set \(flag)")).tag(true)
+            Text(localized("Clear \(flag)")).tag(false)
         }
         .labelsHidden()
         .pickerStyle(.segmented)
@@ -208,13 +215,13 @@ private struct HeaderDiffPreview: View {
 
     private func displayValue(_ value: String, for field: TrackPropertyFieldDiff) -> String {
         guard case .name = field.change else { return value }
-        return value.isEmpty ? "No name" : "“\(value)”"
+        return value.isEmpty ? localized("No name") : "“\(value)”"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if plans.isEmpty {
-                Text(validationError ?? "No changes to apply")
+                Text(validationError ?? localized("No changes to apply"))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -246,7 +253,7 @@ private struct HeaderDiffPreview: View {
                                         }
                                     }
                                 }
-                                DisclosureGroup("Command Preview") {
+                                DisclosureGroup(localized("Command Preview")) {
                                     Text(verbatim: plan.shellEscapedCommand)
                                         .font(.system(.caption, design: .monospaced))
                                 }

@@ -12,17 +12,18 @@ struct ModernProgressTrayView: View {
                 // The outcome emerges from the persistent progress surface.
                 if !model.isExtracting, model.batchRunState != .idle {
                     ProgressStatusSymbol(model: model)
-                        .font(.title2)
-                        .frame(width: 40, height: 40)
+                        .font(.headline)
+                        .frame(width: 28, height: 28)
                         .glassEffect(.regular.tint(tint(model)), in: .circle)
                         .glassEffectID("outcome", in: surfaces)
                         .glassEffectTransition(reduceMotion ? .materialize : .matchedGeometry)
                 }
 
                 ExtractionProgressContentView(model: model)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .glassEffect(.regular.tint(tint(model)), in: .rect(cornerRadius: 18))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 60)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 16))
                     .glassEffectID("progress", in: surfaces)
             }
         }

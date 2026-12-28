@@ -10,12 +10,15 @@ public struct MainWindowView: View {
     @State private var showLogAfterEditing = false
     @State private var clickExclusions = NSHashTable<NSView>.weakObjects()
     private let tint = ChromeTint()
+    private let demoOptions: DemoLaunchOptions
 
     private var showsTray: Bool {
-        model.activeProgressStyle == .modern && model.isModernProgressTrayVisible
+        (model.activeProgressStyle == .modern && model.isModernProgressTrayVisible)
+            || (model.isDemoSnapshotMode && demoOptions.showModernProgress && model.isExtracting)
     }
 
-    public init(model: AppViewModel) {
+    public init(model: AppViewModel, demoOptions: DemoLaunchOptions = DemoLaunchOptions(arguments: [])) {
+        self.demoOptions = demoOptions
         self.model = model
     }
 
@@ -51,6 +54,17 @@ public struct MainWindowView: View {
         .noInitialFocus()
         .task {
             await model.performStartupChecks()
+            guard model.isDemoSnapshotMode else { return }
+            if demoOptions.showModernProgress {
+                // Order the window first so the real bottom transition runs.
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                DemoSnapshotData.showProgress(in: model)
+            } else if demoOptions.showHeaderEditor {
+                showsHeaderEditor = true
+            } else if demoOptions.showLog {
+                model.isShowingLogSheet = true
+            }
         }
         .sheet(isPresented: Binding(
             get: { model.activeProgressStyle == .classic && model.isShowingProgressSheet },
@@ -94,45 +108,45 @@ public struct MainWindowView: View {
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            Button("Add Files…", systemImage: "plus") { model.presentAddFilesPanel() }
-                .help("Add Files (⌘O)")
-            Button("Add Directory…", systemImage: "folder.badge.plus") { model.presentAddDirectoryPanel() }
-                .help("Add Directory")
+            Button(localized("Add Files…"), systemImage: "plus") { model.presentAddFilesPanel() }
+                .help(localized("Add Files (⌘O)"))
+            Button(localized("Add Directory…"), systemImage: "folder.badge.plus") { model.presentAddDirectoryPanel() }
+                .help(localized("Add Directory"))
         }
         ToolbarSpacer(.fixed, placement: .primaryAction)
         ToolbarItemGroup(placement: .primaryAction) {
-            Button("Edit Track Headers…", systemImage: "square.and.pencil") { showsHeaderEditor = true }
+            Button(localized("Edit Track Headers…"), systemImage: "square.and.pencil") { showsHeaderEditor = true }
                 .disabled(!model.canEditTrackProperties)
                 .help(headerEditorHelp)
-            Button("Set Output…", systemImage: "folder.badge.gearshape") { model.presentOutputDirectoryPanel() }
-                .help("Choose Output Directory (⇧⌘O)")
+            Button(localized("Set Output…"), systemImage: "folder.badge.gearshape") { model.presentOutputDirectoryPanel() }
+                .help(localized("Choose Output Directory (⇧⌘O)"))
         }
         ToolbarSpacer(.fixed, placement: .primaryAction)
         ToolbarItemGroup(placement: .primaryAction) {
-            Button("View Log", systemImage: "text.document") { model.isShowingLogSheet = true }
+            Button(localized("View Log"), systemImage: "text.document") { model.isShowingLogSheet = true }
                 .background { TrayClickRegion(exclusions: clickExclusions) }
-                .help("View Extraction Log")
-            Button("Settings…", systemImage: "gearshape") { openSettings() }
+                .help(localized("View Extraction Log"))
+            Button(localized("Settings…"), systemImage: "gearshape") { openSettings() }
                 .background { TrayClickRegion(exclusions: clickExclusions) }
-                .help("Settings (⌘,)")
+                .help(localized("Settings (⌘,)"))
         }
     }
 
     private var headerEditorHelp: String {
-        if model.toolDiscovery.mkvpropeditURL == nil { return "Install mkvpropedit to edit track headers." }
-        if model.isExtracting { return "Wait for extraction to finish." }
-        if model.isEditingTrackProperties { return "Updating track headers…" }
-        if !model.canEditTrackProperties { return "Check one or more tracks to edit their headers." }
-        return "Preview changes to checked tracks before editing source files in place."
+        if model.toolDiscovery.mkvpropeditURL == nil { return localized("Install mkvpropedit to edit track headers.") }
+        if model.isExtracting { return localized("Wait for extraction to finish.") }
+        if model.isEditingTrackProperties { return localized("Updating track headers…") }
+        if !model.canEditTrackProperties { return localized("Check one or more tracks to edit their headers.") }
+        return localized("Preview changes to checked tracks before editing source files in place.")
     }
 
     private var extractionBar: some View {
         let summary = model.preFlightSummary
         return HStack(spacing: 10) {
             if summary.hasInsufficientDiskSpace {
-                Label("Low disk space", systemImage: "exclamationmark.triangle.fill")
+                Label(localized("Low disk space"), systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-                    .help("Estimated output exceeds the \(summary.formattedAvailableDiskBytes ?? "") available.")
+                    .help(localized("Estimated output exceeds the \(summary.formattedAvailableDiskBytes ?? "") available."))
             }
             Text(summary.formattedSummary)
                 .font(.subheadline)
@@ -140,11 +154,11 @@ public struct MainWindowView: View {
                 .lineLimit(2)
                 .help(summary.formattedSummary)
             Spacer(minLength: 0)
-            Button("Clear List") { model.clearList() }
+            Button(localized("Clear List")) { model.clearList() }
                 .buttonStyle(.glass)
                 .disabled(model.files.isEmpty || model.isExtracting)
                 .help("Clear all loaded files (⇧⌘C)")
-            Button("Begin Extract", systemImage: "arrow.down.doc") { model.beginExtraction() }
+            Button(localized("Begin Extract"), systemImage: "arrow.down.doc") { model.beginExtraction() }
                 .buttonStyle(.glassProminent)
                 .tint(model.preferences.accentColor.tintColor)
                 .disabled(!model.canBeginExtraction)
@@ -215,16 +229,16 @@ public struct MainWindowView: View {
                 .foregroundStyle(.orange)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("MKVToolNix command-line tools are required")
+                Text(localized("MKVToolNix command-line tools are required"))
                     .font(.subheadline.weight(.semibold))
-                Text("mkvmerge or mkvextract was not found. Install them with MKVToolNix Installer in Settings.")
+                Text(localized("mkvmerge or mkvextract was not found. Install them with MKVToolNix Installer in Settings."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 8)
 
-            Button("Open Settings to Install…") {
+            Button(localized("Open Settings to Install…")) {
                 model.selectedSettingsTab = .commandLineTools
                 openSettings()
             }
@@ -250,7 +264,7 @@ public struct MainWindowView: View {
 
             Spacer(minLength: 8)
 
-            Button("View Release…") {
+            Button(localized("View Release…")) {
                 model.openAppUpdateReleasePage()
             }
             .controlSize(.small)
@@ -273,12 +287,12 @@ public struct MainWindowView: View {
 
     private var outputDirectoryBar: some View {
         HStack(spacing: 8) {
-            Text("Output Directory:")
+            Text(localized("Output Directory:"))
                 .font(.body)
                 .fixedSize()
 
             TextField(
-                "Leave blank to extract to source directory",
+                localized("Leave blank to extract to source directory"),
                 text: $model.outputDirectoryPath
             )
             .textFieldStyle(.roundedBorder)
@@ -290,7 +304,7 @@ public struct MainWindowView: View {
             }
             .buttonStyle(.glass)
             .help("Choose Output Directory (Shift-Command-O)")
-            .accessibilityLabel("Choose Output Directory")
+            .accessibilityLabel(localized("Choose Output Directory"))
         }
     }
 }

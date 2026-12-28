@@ -151,6 +151,11 @@ public enum ExistingFileBehavior: String, CaseIterable, Codable, Sendable, Ident
 /// Alias matching Wave 3 pre-flight terminology while preserving `ExistingFileBehavior` compatibility.
 public typealias FileCollisionPolicy = ExistingFileBehavior
 
+public enum TrackDisplayDensity: String, Codable, CaseIterable, Sendable {
+    case compact
+    case detailed
+}
+
 /// Extraction progress presentation style (v1.2.0 Wave 3).
 public enum ProgressBarStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case modern
@@ -286,6 +291,7 @@ public enum UserDefaultsKey {
     public static let subtitleConversionFormat = "preferences.subtitleConversionFormat"
 
     // v1.2.0 preferences (Wave 3A progress bar, SSD concurrency, relaunch & notifications)
+    public static let trackDisplayDensity = "preferences.trackDisplayDensity"
     public static let progressBarStyle = "preferences.progressBarStyle"
     public static let modernProgressManualDismissOnly = "preferences.modernProgressManualDismissOnly"
     public static let modernProgressDismissAfterDelay = "preferences.modernProgressDismissAfterDelay"
@@ -350,6 +356,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
     public var subtitleConversionFormat: SubtitleConversionFormat
 
     // v1.2.0 Wave 3A progress bar, SSD concurrency, relaunch & completion notifications
+    public var trackDisplayDensity: TrackDisplayDensity
     public var progressBarStyle: ProgressBarStyle
     public var modernProgressManualDismissOnly: Bool
     public var modernProgressDismissAfterDelay: Bool
@@ -394,6 +401,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         checkMissingASSFonts: Bool = true,
         chapterExportFormat: ChapterExportFormat = .xml,
         subtitleConversionFormat: SubtitleConversionFormat = .original,
+        trackDisplayDensity: TrackDisplayDensity = .detailed,
         progressBarStyle: ProgressBarStyle = .modern,
         modernProgressManualDismissOnly: Bool = false,
         modernProgressDismissAfterDelay: Bool = true,
@@ -430,6 +438,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         self.checkMissingASSFonts = checkMissingASSFonts
         self.chapterExportFormat = chapterExportFormat
         self.subtitleConversionFormat = subtitleConversionFormat
+        self.trackDisplayDensity = trackDisplayDensity
         self.progressBarStyle = progressBarStyle
         self.modernProgressManualDismissOnly = modernProgressManualDismissOnly
         self.modernProgressDismissAfterDelay = modernProgressDismissAfterDelay
@@ -504,6 +513,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         case checkMissingASSFonts
         case chapterExportFormat
         case subtitleConversionFormat
+        case trackDisplayDensity
         case progressBarStyle
         case modernProgressManualDismissOnly
         case modernProgressDismissAfterDelay
@@ -553,6 +563,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
             checkMissingASSFonts: value(.checkMissingASSFonts, defaults.checkMissingASSFonts),
             chapterExportFormat: value(.chapterExportFormat, defaults.chapterExportFormat),
             subtitleConversionFormat: value(.subtitleConversionFormat, defaults.subtitleConversionFormat),
+            trackDisplayDensity: value(.trackDisplayDensity, defaults.trackDisplayDensity),
             progressBarStyle: value(.progressBarStyle, defaults.progressBarStyle),
             modernProgressManualDismissOnly: value(.modernProgressManualDismissOnly, defaults.modernProgressManualDismissOnly),
             modernProgressDismissAfterDelay: value(.modernProgressDismissAfterDelay, defaults.modernProgressDismissAfterDelay),
@@ -627,6 +638,7 @@ extension ExtractionPreferences {
             checkMissingASSFonts: bool(UserDefaultsKey.checkMissingASSFonts, fallback.checkMissingASSFonts),
             chapterExportFormat: choice(UserDefaultsKey.chapterExportFormat, fallback.chapterExportFormat),
             subtitleConversionFormat: choice(UserDefaultsKey.subtitleConversionFormat, fallback.subtitleConversionFormat),
+            trackDisplayDensity: choice(UserDefaultsKey.trackDisplayDensity, fallback.trackDisplayDensity),
             progressBarStyle: choice(UserDefaultsKey.progressBarStyle, fallback.progressBarStyle),
             modernProgressManualDismissOnly: bool(UserDefaultsKey.modernProgressManualDismissOnly, fallback.modernProgressManualDismissOnly),
             modernProgressDismissAfterDelay: bool(UserDefaultsKey.modernProgressDismissAfterDelay, fallback.modernProgressDismissAfterDelay),
@@ -673,6 +685,7 @@ extension ExtractionPreferences {
         defaults.set(checkMissingASSFonts, forKey: UserDefaultsKey.checkMissingASSFonts)
         defaults.set(chapterExportFormat.rawValue, forKey: UserDefaultsKey.chapterExportFormat)
         defaults.set(subtitleConversionFormat.rawValue, forKey: UserDefaultsKey.subtitleConversionFormat)
+        defaults.set(trackDisplayDensity.rawValue, forKey: UserDefaultsKey.trackDisplayDensity)
         defaults.set(progressBarStyle.rawValue, forKey: UserDefaultsKey.progressBarStyle)
         defaults.set(modernProgressManualDismissOnly, forKey: UserDefaultsKey.modernProgressManualDismissOnly)
         defaults.set(modernProgressDismissAfterDelay, forKey: UserDefaultsKey.modernProgressDismissAfterDelay)

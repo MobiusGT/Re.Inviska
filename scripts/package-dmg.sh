@@ -44,7 +44,7 @@ plutil -lint -s "$INFO_PLIST_TEMPLATE" || die "Info.plist.in is not a valid prop
 VERSION_OVERRIDE="${1:-${VERSION:-}}"
 if [[ -n "$VERSION_OVERRIDE" ]]; then
     if [[ ! "$VERSION_OVERRIDE" =~ $VERSION_PATTERN ]]; then
-        printf 'Error: invalid VERSION "%s" (expected 2-4 dot-separated numbers such as 1.1.0)\n' \
+        printf 'Error: invalid VERSION "%s" (expected 2-4 dot-separated numbers such as 1.2.0)\n' \
             "${VERSION_OVERRIDE//[^[:alnum:]._-]/?}" >&2
         exit 1
     fi
@@ -159,6 +159,27 @@ echo "==> Assembling staged bundle ($STAGED_APP_BUNDLE)..."
 cp "$BUILT_BINARY" "$STAGED_APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
 chmod +x "$STAGED_APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
 
+# Keep SwiftPM's bundle names and layout intact for Bundle.module. Swift Build
+# compiles catalogs itself. Older command-line SwiftPM copies the raw catalog.
+echo "==> Staging SwiftPM resource bundles..."
+RESOURCES="$STAGED_APP_BUNDLE/Contents/Resources"
+CORE_BUNDLE="ReInviska_ReInviskaCore.bundle"
+for bundle in "$BIN_DIR"/*.bundle; do
+    [[ -d "$bundle" ]] || continue
+    ditto "$bundle" "$RESOURCES/$(basename "$bundle")"
+done
+
+core_resources="$RESOURCES/$CORE_BUNDLE"
+[[ -d "$core_resources" ]] || die "missing SwiftPM bundle: $CORE_BUNDLE"
+if [[ -d "$core_resources/Contents/Resources" ]]; then
+    core_resources="$core_resources/Contents/Resources"
+fi
+if [[ -f "$core_resources/Localizable.xcstrings" ]]; then
+    xcrun xcstringstool compile "$core_resources/Localizable.xcstrings" --output-directory "$core_resources"
+fi
+strings_path="${core_resources#"$RESOURCES/"}"/en.lproj/Localizable.strings
+[[ -s "$RESOURCES/$strings_path" ]] || die "missing compiled English localization"
+
 echo "==> Writing Info.plist from Info.plist.in..."
 cp "$INFO_PLIST_TEMPLATE" "$STAGED_INFO_PLIST"
 if [[ -n "$VERSION_OVERRIDE" ]]; then
@@ -226,6 +247,9 @@ VISIBLE_ENTRIES="$(cd "$VERIFY_MOUNT" && ls -1 | tr '\n' ' ')"
 [[ "$VISIBLE_ENTRIES" == "Applications $APP_NAME " ]] || die "unexpected DMG contents: $VISIBLE_ENTRIES"
 [[ -L "$VERIFY_MOUNT/Applications" && "$(readlink "$VERIFY_MOUNT/Applications")" == "/Applications" ]] \
     || die "DMG Applications entry is not a symlink to /Applications"
+mounted_resources="$VERIFY_MOUNT/$APP_NAME/Contents/Resources"
+[[ -d "$mounted_resources/$CORE_BUNDLE" && -s "$mounted_resources/$strings_path" ]] \
+    || die "DMG is missing the SwiftPM bundle or its English localization"
 codesign --verify --deep --strict "$VERIFY_MOUNT/$APP_NAME"
 [[ "$(plist_value CFBundleShortVersionString "$VERIFY_MOUNT/$APP_NAME/Contents/Info.plist")" == "$APP_VERSION" ]] \
     || die "DMG app version does not match $APP_VERSION"

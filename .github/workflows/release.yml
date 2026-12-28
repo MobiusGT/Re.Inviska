@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release
@@ -50,7 +52,7 @@ jobs:
             raw="${raw#v}"
           fi
           if [[ ! "$raw" =~ $version_pattern ]]; then
-            echo "::error::Release version must match ${version_pattern} (e.g. 1.1.0)."
+            echo "::error::Release version must match ${version_pattern} (e.g. 1.2.0)."
             # Echo only a sanitized copy: no newlines or colons, so it cannot form a workflow command.
             printf 'Received (sanitized): %s\n' "${raw//[^[:alnum:]._-]/?}" >&2
             exit 1
@@ -117,6 +119,11 @@ jobs:
           (cd dist && shasum -a 256 -c Re.Inviska-arm64.dmg.sha256)
           [[ "$(plutil -extract CFBundleShortVersionString raw -o - dist/Re.Inviska.app/Contents/Info.plist)" == "$RELEASE_VERSION" ]]
           [[ "$(plutil -extract CFBundleVersion raw -o - dist/Re.Inviska.app/Contents/Info.plist)" == "$RELEASE_VERSION" ]]
+
+      - name: Attest verified disk image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/Re.Inviska-arm64.dmg
 
       - name: Publish GitHub Release
         env:

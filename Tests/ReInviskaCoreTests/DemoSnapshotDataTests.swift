@@ -21,6 +21,17 @@ struct DemoSnapshotDataTests {
         ])
         #expect(model.hasAnyCheckedItem)
         #expect(model.isToolsReady)
+        #expect(model.toolDiscovery.mkvpropeditURL?.lastPathComponent == "mkvpropedit")
+        #expect(model.currentAppVersion == "1.2.0")
+        #expect(!model.preferences.savedSelectionPresets.isEmpty)
+        #expect(!model.batchCodecItems.isEmpty)
+        #expect(model.preFlightSummary.fileCount == 3)
+        #expect(model.preFlightSummary.estimatedBytes > 1_000_000_000)
+        let tracks = model.files.flatMap(\.tracks)
+        #expect(tracks.contains { $0.isHearingImpaired })
+        #expect(tracks.contains { $0.isCommentary })
+        #expect(tracks.contains { $0.isOriginal })
+        #expect(tracks.contains { $0.pixelDimensions != nil && $0.defaultDuration != nil })
         #expect(model.toolInstallState == .installed)
         #expect(model.toolDiscovery.source == .appManaged)
         #expect(model.preferences.appearance == .dark)
@@ -51,7 +62,7 @@ struct DemoSnapshotDataTests {
         let usersRoot = home.deletingLastPathComponent().path + "/"
 
         var strings = [model.outputDirectoryPath, model.customToolsDirectoryPath]
-        strings += [model.toolDiscovery.mkvmergeURL, model.toolDiscovery.mkvextractURL].compactMap { $0?.path }
+        strings += [model.toolDiscovery.mkvmergeURL, model.toolDiscovery.mkvextractURL, model.toolDiscovery.mkvpropeditURL].compactMap { $0?.path }
         for file in model.files {
             strings += [file.url.path, file.url.absoluteString, file.canonicalPath, file.rawJSON]
         }
@@ -133,6 +144,33 @@ struct DemoSnapshotDataTests {
     func scrollSettingsToBottom(arguments: [String], expected: Bool) {
         let options = DemoLaunchOptions(arguments: arguments)
         #expect(options.scrollSettingsToBottom == expected)
+    }
+
+    @Test("Demo sheets and progress require demo mode and cannot obscure Settings")
+    func demoSurfaces() {
+        let progress = "--demo-modern-progress"
+        let editor = "--demo-header-editor"
+        let log = "--demo-log"
+        let live = DemoLaunchOptions(arguments: [progress, editor, log])
+        #expect(!live.showModernProgress && !live.showHeaderEditor && !live.showLog)
+        let settings = DemoLaunchOptions(arguments: ["--demo-mode", "--demo-settings", progress, editor, log])
+        #expect(!settings.showModernProgress && !settings.showHeaderEditor && !settings.showLog)
+        #expect(DemoLaunchOptions(arguments: ["--demo-mode", log]).showLog)
+        #expect(DemoLaunchOptions(arguments: ["--demo-mode", progress]).showModernProgress)
+        #expect(DemoLaunchOptions(arguments: ["--demo-mode", editor]).showHeaderEditor)
+    }
+
+    @Test("Demo progress uses fixed file and byte weights")
+    func demoProgress() {
+        let model = DemoSnapshotData.makeDemoViewModel()
+        DemoSnapshotData.showProgress(in: model)
+        #expect(model.isExtracting)
+        #expect(model.currentFileName == model.files[1].fileName)
+        #expect(model.currentFileIndex == 2)
+        #expect(model.totalFilesInBatch == 3)
+        #expect(model.currentFileProgress == 0.44)
+        #expect(abs(model.overallBatchProgress - 0.67) < 0.0001)
+        #expect(model.estimatedTimeRemaining == nil)
     }
 
     @Test("Appearance and accent map to SwiftUI values; teal is #5E9A8E")

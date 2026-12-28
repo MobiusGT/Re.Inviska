@@ -16,27 +16,78 @@ struct TrackDisplayTests {
     )
 
     @Test func localizedCodes() {
-        #expect(TrackDisplay.language(audio, locale: english) == "jpn (Japanese)")
-        #expect(TrackDisplay.language(audio, locale: Locale(identifier: "fr_FR")) == "jpn (japonais)")
-        #expect(TrackDisplay.language(video, locale: english) == "und")
+        #expect(TrackDisplay.language(audio, locale: english) == "Japanese")
+        #expect(TrackDisplay.language(audio, locale: Locale(identifier: "fr_FR")) == "japonais")
+        #expect(TrackDisplay.language(video, locale: english) == nil)
         let regional = MKVTrack(id: 1, type: .subtitles, typeIndex: 1, codec: "ASS", codecID: "S_TEXT/ASS",
                                 language: "und", languageIETF: "pt-BR")
-        #expect(TrackDisplay.language(regional, locale: english) == "pt-BR (Portuguese)")
+        #expect(TrackDisplay.language(regional, locale: english) == "Portuguese")
     }
 
-    @Test func audioSummaryDoesNotTreatPacketDurationAsFrameRate() {
-        #expect(TrackDisplay.metadata(audio, locale: english) == "6 ch · 44.1 kHz · 640 kb/s · 01:02:03")
+    @Test(arguments: [
+        ("HEVC/H.265/MPEG-H", "V_MPEGH/ISO/HEVC", "H.265"),
+        ("AVC/H.264/MPEG-4", "V_MPEG4/ISO/AVC", "H.264"),
+        ("AV1", "V_AV1", "AV1"), ("VP9", "V_VP9", "VP9"), ("VP8", "V_VP8", "VP8"),
+        ("MPEG-2", "V_MPEG2", "MPEG-2"), ("VC-1", "V_MS/VFW/FOURCC", "VC-1"),
+        ("E-AC-3", "A_EAC3", "EAC3"), ("AC-3", "A_AC3", "AC3"),
+        ("TrueHD Atmos", "A_TRUEHD", "TrueHD Atmos"), ("DTS-HD Master Audio", "A_DTS", "DTS-HD MA"),
+        ("Opus", "A_OPUS", "Opus"), ("FLAC", "A_FLAC", "FLAC"), ("AAC", "A_AAC", "AAC"),
+        ("ALAC", "A_ALAC", "ALAC"), ("PCM", "A_PCM/INT/LIT", "PCM"),
+        ("Vorbis", "A_VORBIS", "Vorbis"), ("MP3", "A_MPEG/L3", "MP3"),
+        ("SubRip/SRT", "S_TEXT/UTF8", "SRT"), ("HDMV PGS", "S_HDMV/PGS", "PGS"),
+        ("SubStationAlpha", "S_TEXT/ASS", "ASS"), ("VobSub", "S_VOBSUB", "VobSub"),
+        ("WebVTT", "S_TEXT/WEBVTT", "VTT"), ("New codec", "A_NEW", "New codec")
+    ])
+    func codecLabels(_ name: String, _ id: String, _ expected: String) {
+        let type: MKVTrackType = id.hasPrefix("V_") ? .video : (id.hasPrefix("A_") ? .audio : .subtitles)
+        let track = MKVTrack(id: 0, type: type, typeIndex: 1, codec: name, codecID: id,
+                             vfwFourCC: name == "VC-1" ? "WVC1" : nil)
+        #expect(TrackDisplay.codec(track) == expected)
     }
 
-    @Test func videoSummaryUsesNanoseconds() {
-        #expect(TrackDisplay.metadata(video, locale: english) == "1920×1080 · 23.976 fps · 5.5 Mb/s")
+    @Test(arguments: [
+        ("3840×2160", "UHD"), ("3840x1600", "UHD"), ("2560x1440", "1440p"),
+        ("1920x1080", "1080p"), ("1920x800", "1080p"), ("1280x720", "720p"),
+        ("720x576", "576p"), ("720x480", "480p"), ("640x480", "480p"),
+        ("1024x600", "1024×600"), ("7680x4320", "7680×4320")
+    ])
+    func resolutionLabels(_ dimensions: String, _ expected: String) {
+        #expect(TrackDisplay.resolution(dimensions) == expected)
+    }
+
+    @Test(arguments: [(8, "7.1"), (6, "5.1"), (2, "2.0"), (1, "1.0"), (4, "4 ch")])
+    func channelLabels(_ count: Int, _ expected: String) {
+        let track = MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "Opus", codecID: "A_OPUS",
+                             language: "eng", audioChannels: count)
+        #expect(TrackDisplay.badges(track, density: .detailed, locale: english).map(\.title) == ["English", "Opus", expected])
+    }
+
+    @Test func densityKeepsCoreFlagsAndHidesOriginalAndMeasurements() {
+        let track = MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "Opus", codecID: "A_OPUS",
+                             language: "eng", isDefault: true, isForced: true, isHearingImpaired: true,
+                             isCommentary: true, isOriginal: true, audioChannels: 8, audioSamplingFrequency: 48_000,
+                             tagBPS: 192_000, tagDuration: "00:04:01.123")
+        let core = TrackDisplay.badges(track, density: .compact, locale: english)
+        #expect(core.map(\.title) == ["English", "Opus", "Default", "Forced", "SDH", "Commentary"])
+        #expect(core.filter(\.isFlag).count == 4)
+        let detailed = TrackDisplay.badges(track, density: .detailed, locale: english)
+        #expect(detailed.map(\.title) == ["English", "Opus", "7.1", "48 kHz", "192 kb/s", "00:04:01",
+                                         "Default", "Forced", "SDH", "Commentary", "Original"])
+    }
+
+    @Test func measurementsUseVideoFrameDurationOnly() {
+        #expect(TrackDisplay.badges(audio, density: .detailed, locale: english).map(\.title)
+                == ["Japanese", "TrueHD", "5.1", "44.1 kHz", "640 kb/s", "01:02:03"])
+        #expect(TrackDisplay.badges(video, density: .detailed, locale: english).map(\.title)
+                == ["H.265", "1080p", "23.98 fps", "5.5 Mb/s"])
+        #expect(TrackDisplay.badges(video, density: .compact, locale: english).map(\.title) == ["H.265"])
     }
 
     @Test func absentAndInvalidMeasurementsAreHidden() {
         let empty = MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "", codecID: "",
                              audioChannels: 0, audioSamplingFrequency: -1, pixelDimensions: "",
                              defaultDuration: 0, tagBPS: -1, tagDuration: "")
-        #expect(TrackDisplay.metadata(empty).isEmpty)
+        #expect(TrackDisplay.badges(empty, density: .detailed).allSatisfy { $0.id == .codec })
     }
 
     @Test(arguments: ["jpn", "Ja-JP", " JAPANESE ", "cafe", "truehd", "A_TRUE", "Dolby"])

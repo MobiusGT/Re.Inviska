@@ -18,24 +18,24 @@ public struct PreferencesSettingsView: View {
 
             Section {
                 Toggle(
-                    "Check for Re:Inviska updates on launch",
+                    localized("Check for Re:Inviska updates on launch"),
                     isOn: $model.preferences.checkForAppUpdatesOnLaunch
                 )
                 .controlSize(.mini)
 
-                LabeledContent("Current version") {
+                LabeledContent(localized("Current version")) {
                     Text(model.currentAppVersion)
                         .monospacedDigit()
                         .textSelection(.enabled)
                 }
 
-                LabeledContent("Status") {
+                LabeledContent(localized("Status")) {
                     AppUpdateStatusLabel(model: model)
                 }
 
                 AppUpdateActionButtons(model: model)
             } header: {
-                Text("App Updates")
+                Text(localized("App Updates"))
             } footer: {
                 Text("Checks GitHub Releases at most once a day on launch. No other data leaves your Mac.")
             }

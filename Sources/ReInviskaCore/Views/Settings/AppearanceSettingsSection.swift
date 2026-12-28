@@ -5,29 +5,35 @@ struct AppearanceSettingsSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Section("Appearance") {
-            Picker("Theme", selection: $model.preferences.appearance) {
+        Section(localized("Appearance")) {
+            Picker(localized("Theme"), selection: $model.preferences.appearance) {
                 ForEach(AppAppearance.allCases) { appearance in
                     Text(appearance.displayName).tag(appearance)
                 }
             }
             .pickerStyle(.segmented)
 
-            LabeledContent("Accent color") {
+            Picker(localized("Track Info"), selection: $model.preferences.trackDisplayDensity) {
+                Text(localized("Compact")).tag(TrackDisplayDensity.compact)
+                Text(localized("Detailed")).tag(TrackDisplayDensity.detailed)
+            }
+            .pickerStyle(.segmented)
+
+            LabeledContent(localized("Accent color")) {
                 AccentColorSwatchPicker(selection: $model.preferences.accentColor)
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Progress Style", selection: $model.preferences.progressBarStyle) {
+                Picker(localized("Progress Style"), selection: $model.preferences.progressBarStyle) {
                     ForEach(ProgressBarStyle.allCases) { style in
-                        Text(style.displayName).tag(style)
+                        Text(style == .modern ? localized("Modern") : localized("Classic")).tag(style)
                     }
                 }
                 .pickerStyle(.segmented)
                 .disabled(model.isExtracting)
 
                 if model.isExtracting {
-                    Text("You can change the progress style when extraction finishes.")
+                    Text(localized("You can change the progress style when extraction finishes."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -48,27 +54,26 @@ private struct ModernDismissOptions: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
-            Toggle("Manual dismiss only", isOn: Binding(
+            Toggle(localized("Manual dismiss only"), isOn: Binding(
                 get: { model.preferences.modernProgressManualDismissOnly },
                 set: model.setModernProgressManualDismissOnly
             ))
 
             VStack(alignment: .leading, spacing: 10) {
                 delayRow
-                Toggle("Dismiss when clicking outside progress area", isOn: Binding(
+                Toggle(localized("Dismiss when clicking outside progress area"), isOn: Binding(
                     get: { model.preferences.modernProgressDismissOnClickOutside },
                     set: model.setModernProgressDismissOnClickOutside
                 ))
-                Toggle("Dismiss when adding new files", isOn: Binding(
+                Toggle(localized("Dismiss when adding new files"), isOn: Binding(
                     get: { model.preferences.modernProgressDismissOnAddFiles },
                     set: model.setModernProgressDismissOnAddFiles
                 ))
             }
-            .controlSize(.mini)
             .disabled(model.preferences.modernProgressManualDismissOnly)
             .opacity(model.preferences.modernProgressManualDismissOnly ? 0.6 : 1)
 
-            Text("Hover over the tray to pause the timer. Errors and cancellations stay visible until you dismiss them.")
+            Text(localized("Hover over the tray to pause the timer. Errors and cancellations stay visible until you dismiss them."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -80,25 +85,25 @@ private struct ModernDismissOptions: View {
         let range = ExtractionPreferences.modernProgressDismissDelayRange
         let seconds = model.preferences.modernProgressDismissDelaySeconds
         return HStack(spacing: 8) {
-            Text("Dismiss after delay")
+            Text(localized("Dismiss after delay")).font(.body)
             Spacer()
             Slider(value: Binding(
                 get: { Double(model.preferences.modernProgressDismissDelaySeconds) },
                 set: { model.setModernProgressDismissDelaySeconds(Int($0.rounded())) }
             ), in: Double(range.lowerBound)...Double(range.upperBound), step: 1) {
-                Text("Dismissal delay")
+                Text(localized("Dismissal delay"))
             }
             .labelsHidden()
-            .controlSize(.small)
             .frame(maxWidth: 180)
             .accessibilityValue("\(seconds) seconds")
             .disabled(!model.preferences.modernProgressDismissAfterDelay)
 
             Text("\(seconds)s")
+                .font(.body)
                 .monospacedDigit()
                 .frame(minWidth: 30, alignment: .trailing)
                 .foregroundStyle(.secondary)
-            Toggle("Dismiss after delay", isOn: Binding(
+            Toggle(localized("Dismiss after delay"), isOn: Binding(
                 get: { model.preferences.modernProgressDismissAfterDelay },
                 set: model.setModernProgressDismissAfterDelay
             ))

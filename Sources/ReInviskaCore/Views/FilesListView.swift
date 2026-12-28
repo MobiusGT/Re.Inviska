@@ -37,7 +37,7 @@ public struct FilesListView: View {
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text("Files List")
+                Text(localized("Files List"))
                     .font(.headline)
 
                 if !model.files.isEmpty {
@@ -49,19 +49,20 @@ public struct FilesListView: View {
 
                 if installingFont {
                     ProgressView().controlSize(.small)
-                    Text("Installing font…").font(.caption)
+                    Text(localized("Installing font…")).font(.caption)
                 }
 
                 if model.isInspectingFiles {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Inspecting…")
+                    Text(localized("Inspecting…"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
             }
+            .frame(minHeight: 20)
 
             GeometryReader { geometry in
                 ZStack(alignment: .topLeading) {
@@ -194,7 +195,7 @@ public struct FilesListView: View {
         ContentUnavailableView {
             Label("No Files Loaded", systemImage: "film.stack")
         } description: {
-            Text("Drop MKV files or folders here, or press ⌘O")
+            Text(localized("Drop MKV files or folders here, or press ⌘O"))
         } actions: {
             HStack(spacing: 8) {
                 Button("Add Files…") {
@@ -243,7 +244,7 @@ public struct FilesListView: View {
 
         case .track(let fileID, let trackID, _, _, _, _):
             if let file = files[fileID], let track = file.tracks.first(where: { $0.id == trackID }) {
-                TrackRowView(track: track) {
+                TrackRowView(track: track, density: model.preferences.trackDisplayDensity) {
                     model.setTrackSelected(fileID: fileID, trackID: trackID, isSelected: $0)
                 }
                 .equatable()
@@ -309,7 +310,7 @@ public struct FilesListView: View {
                 .draggable(FinderExport(model: model, file: file, item: .attachment(attachment)))
                 .contextMenu {
                     if FontDeduplicator.isFontAttachment(attachment) {
-                        Button("Install Font…", systemImage: "textformat") {
+                        Button(localized("Install Font…"), systemImage: "textformat") {
                             fontRequest = FontRequest(fileID: fileID, attachment: attachment)
                         }
                         .disabled(installingFont || !model.isToolsReady || model.isDemoSnapshotMode)
@@ -497,41 +498,60 @@ private struct CopyCommandMenuItem: View {
 
 private struct TrackRowView: View, Equatable {
     let track: MKVTrack
+    let density: TrackDisplayDensity
     let onSetSelected: (Bool) -> Void
+    @Environment(\.locale) private var locale
 
     nonisolated static func == (lhs: TrackRowView, rhs: TrackRowView) -> Bool {
-        lhs.track == rhs.track
+        lhs.track == rhs.track && lhs.density == rhs.density
     }
 
     var body: some View {
         let title = "\(track.type.inviskaLabelPrefix) \(track.typeIndex) · \(track.displayName)"
-        let metadata = TrackDisplay.metadata(track)
-        HStack(spacing: 6) {
+        let badges = TrackDisplay.badges(track, density: density, locale: locale)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             Toggle(title, isOn: Binding(get: { track.isSelected }, set: { onSetSelected($0) }))
                 .toggleStyle(.checkbox)
                 .labelsHidden()
 
-            VStack(alignment: .leading, spacing: 2) {
+            ViewThatFits(in: .horizontal) {
                 HStack(spacing: 5) {
                     Text(title)
-                    if track.isDefault { RowFlagBadge(title: "Default") }
-                    if track.isForced { RowFlagBadge(title: "Forced") }
-                    if track.isHearingImpaired { RowFlagBadge(title: "SDH") }
-                    if track.isCommentary { RowFlagBadge(title: "Commentary") }
-                    if track.isOriginal { RowFlagBadge(title: "Original") }
+                    badgeStrip(badges, small: false)
                 }
-                Text([TrackDisplay.language(track), track.codecDisplay, metadata]
-                    .filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .fixedSize()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).lineLimit(1).truncationMode(.middle).help(title)
+                    badgeStrip(badges, small: true)
+                }
             }
-            .fixedSize(horizontal: true, vertical: false)
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { onSetSelected(!track.isSelected) }
         }
         .padding(.leading, 24)
         .padding(.vertical, 3)
-        .contentShape(Rectangle())
-        .onTapGesture { onSetSelected(!track.isSelected) }
+        // The two-axis scroll view otherwise proposes unlimited width. Leave the
+        // stack's 8-point insets and preserve horizontal scrolling for attachments.
+        .containerRelativeFrame(.horizontal, alignment: .leading) { width, _ in max(0, width - 16) }
+    }
+
+    private func badgeStrip(_ badges: [TrackDisplay.Badge], small: Bool) -> some View {
+        HStack(spacing: small ? 3 : 4) {
+            ForEach(badges) { badge in
+                Text(verbatim: badge.title)
+                    .font((small ? Font.caption2 : .caption).weight(.medium))
+                    .lineLimit(1)
+                    .foregroundStyle(badge.isFlag ? .primary : .secondary)
+                    .padding(.horizontal, small ? 4 : 5)
+                    .padding(.vertical, small ? 0 : 1)
+                    .background {
+                        Capsule().fill(badge.isFlag ? AnyShapeStyle(.tint.opacity(0.20)) : AnyShapeStyle(.secondary.opacity(0.13)))
+                    }
+                    .help(badge.title)
+            }
+        }
     }
 }
 
@@ -675,21 +695,5 @@ private struct AttachmentRowView: View, Equatable {
         .onTapGesture {
             onSetSelected(!isSelected)
         }
-    }
-}
-
-private struct RowFlagBadge: View, Equatable {
-    let title: String
-
-    var body: some View {
-        Text(title)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.secondary.opacity(0.14))
-            )
     }
 }

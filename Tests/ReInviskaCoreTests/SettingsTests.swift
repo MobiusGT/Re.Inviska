@@ -18,6 +18,26 @@ struct SettingsTests {
         #expect(reloaded.preferences.accentColor == .system)
     }
 
+    @Test @MainActor func densityPersistsAcrossLaunches() throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let model = AppViewModel(userDefaults: scratch.defaults)
+        #expect(model.preferences.trackDisplayDensity == .detailed)
+        model.preferences.trackDisplayDensity = .compact
+        #expect(scratch.defaults.string(forKey: UserDefaultsKey.trackDisplayDensity) == "compact")
+        #expect(AppViewModel(userDefaults: scratch.defaults).preferences.trackDisplayDensity == .compact)
+        let data = try JSONEncoder().encode(model.preferences)
+        #expect(try JSONDecoder().decode(ExtractionPreferences.self, from: data).trackDisplayDensity == .compact)
+        scratch.defaults.set("future", forKey: UserDefaultsKey.trackDisplayDensity)
+        #expect(ExtractionPreferences.load(from: scratch.defaults).trackDisplayDensity == .detailed)
+    }
+
+    @Test(arguments: ["{}", #"{"trackDisplayDensity":"future"}"#])
+    func missingOrUnknownDensity(_ json: String) throws {
+        let prefs = try JSONDecoder().decode(ExtractionPreferences.self, from: Data(json.utf8))
+        #expect(prefs.trackDisplayDensity == .detailed)
+    }
+
     @Test func playableContainerPreference() throws {
         let scratch = try IsolatedTestDefaults()
         defer { scratch.tearDown() }

@@ -11,7 +11,7 @@ public struct BatchExtractColumnView: View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Batch Extract").font(.headline)
+                    Text(localized("Batch Extract")).font(.headline)
                     Spacer()
                     SelectionPresetsMenu(model: model)
                 }
@@ -20,7 +20,7 @@ public struct BatchExtractColumnView: View {
                     Color(nsColor: .textBackgroundColor)
 
                     if model.batchExtractItems.isEmpty {
-                        Text("Load files to select tracks in batch")
+                        Text(localized("Load files to select tracks in batch"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -30,7 +30,7 @@ public struct BatchExtractColumnView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 TrackNameMatchView(model: model)
                                 Divider()
-                                BatchSectionHeader(title: "By Track Number")
+                                BatchSectionHeader(title: localized("By Track Number"))
 
                                 ForEach(model.batchExtractItems) { item in
                                     BatchToggleRow(title: item.title, state: item.selectionState) {
@@ -42,7 +42,7 @@ public struct BatchExtractColumnView: View {
                                     Divider()
                                         .padding(.vertical, 4)
 
-                                    BatchSectionHeader(title: "By Language & Flag")
+                                    BatchSectionHeader(title: localized("By Language & Flag"))
 
                                     ForEach(model.batchLanguageFlagItems) { item in
                                         BatchToggleRow(title: item.title, state: item.selectionState) {
@@ -52,7 +52,7 @@ public struct BatchExtractColumnView: View {
                                 }
                                 if !model.batchCodecItems.isEmpty {
                                     Divider().padding(.vertical, 4)
-                                    BatchSectionHeader(title: "By Codec")
+                                    BatchSectionHeader(title: localized("By Codec"))
                                     ForEach(model.batchCodecItems) { item in
                                         BatchToggleRow(title: item.title, state: item.selectionState) {
                                             model.toggleBatchCodecItem(item.key)
@@ -74,9 +74,9 @@ public struct BatchExtractColumnView: View {
             .frame(maxHeight: .infinity)
 
             HStack(spacing: 12) {
-                Toggle("Timecodes", isOn: $model.extractTimecodes)
+                Toggle(localized("Timecodes"), isOn: $model.extractTimecodes)
                     .help("Extract timecodes for selected tracks")
-                Toggle("Cues", isOn: $model.extractCues)
+                Toggle(localized("Cues"), isOn: $model.extractCues)
                     .help("Extract cues for selected tracks")
             }
             .toggleStyle(.checkbox)
@@ -129,7 +129,7 @@ private struct TrackNameMatchView: View {
     @State private var type: MKVTrackType?
 
     var body: some View {
-        DisclosureGroup("Track Name Match") {
+        DisclosureGroup(localized("Track Name Match")) {
             VStack(alignment: .leading, spacing: 6) {
                 TextField(isRegex ? "Regular expression" : "Contains…", text: $query)
                     .textFieldStyle(.roundedBorder)

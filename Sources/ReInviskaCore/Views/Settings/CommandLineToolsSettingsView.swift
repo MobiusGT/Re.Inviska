@@ -9,17 +9,17 @@ public struct CommandLineToolsSettingsView: View {
 
     public var body: some View {
         Form {
-            Section("Tool Status") {
-                LabeledContent("Status") {
+            Section(localized("Tool Status")) {
+                LabeledContent(localized("Status")) {
                     statusBadge
                 }
 
-                LabeledContent("Active Source") {
+                LabeledContent(localized("Active Source")) {
                     Text(model.toolDiscovery.source.rawValue)
                         .foregroundStyle(model.isToolsReady ? .primary : .secondary)
                 }
 
-                LabeledContent("Installed Version") {
+                LabeledContent(localized("Installed Version")) {
                     if let version = model.toolDiscovery.parsedVersion {
                         Text(verbatim: "v\(version)")
                             .monospacedDigit()
@@ -27,7 +27,7 @@ public struct CommandLineToolsSettingsView: View {
                         Text("v\(installed)")
                             .monospacedDigit()
                     } else {
-                        Text(model.isToolsReady ? "Unknown" : "Not Found")
+                        Text(model.isToolsReady ? "Unknown" : localized("Not Found"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -43,7 +43,7 @@ public struct CommandLineToolsSettingsView: View {
                     .font(.callout)
                 }
 
-                LabeledContent("Latest Version") {
+                LabeledContent(localized("Latest Version")) {
                     HStack(spacing: 6) {
                         if model.isCheckingUpdates {
                             ProgressView()
@@ -75,7 +75,7 @@ public struct CommandLineToolsSettingsView: View {
                     if let url = model.toolDiscovery.mkvpropeditURL {
                         binaryPathLabel(url)
                     } else {
-                        Text("Not found · Optional for header editing")
+                        Text(localized("Not found · Optional for header editing"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -92,15 +92,15 @@ public struct CommandLineToolsSettingsView: View {
                 }
                 .padding(.vertical, 2)
             } header: {
-                Text("MKVToolNix Installer")
+                Text(localized("MKVToolNix Installer"))
             } footer: {
                 Text("Installs the verified Apple Silicon build from mkvtoolnix.download in Application Support. No admin password required.")
             }
 
-            Section("Custom Directory Override") {
-                LabeledContent("Directory") {
+            Section(localized("Custom Directory Override")) {
+                LabeledContent(localized("Directory")) {
                     if model.customToolsDirectoryPath.isEmpty {
-                        Text("Auto-Detect")
+                        Text(localized("Auto-Detect"))
                             .foregroundStyle(.secondary)
                     } else {
                         Text((model.customToolsDirectoryPath as NSString).abbreviatingWithTildeInPath)
@@ -112,12 +112,12 @@ public struct CommandLineToolsSettingsView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Choose Custom Directory…") {
+                    Button(localized("Choose Custom Directory…")) {
                         model.presentCustomToolsDirectoryPanel()
                     }
                     .disabled(model.installerProgress.isActive)
 
-                    Button("Reset to Auto-Detect") {
+                    Button(localized("Reset to Auto-Detect")) {
                         model.resetCustomToolsDirectory()
                     }
                     .disabled(model.customToolsDirectoryPath.isEmpty || model.installerProgress.isActive)
@@ -136,7 +136,7 @@ public struct CommandLineToolsSettingsView: View {
         .disabled(model.installerProgress.isActive || model.isInstallingViaHomebrew)
 
         if model.toolInstallState == .installed {
-            Button("Check for Updates") {
+            Button(localized("Check for Updates")) {
                 Task { await model.refreshToolStatus(checkLatestOnline: true) }
             }
             .disabled(model.isCheckingUpdates || model.installerProgress.isActive)
@@ -154,13 +154,13 @@ public struct CommandLineToolsSettingsView: View {
     private var statusBadge: some View {
         switch model.toolInstallState {
         case .installed:
-            Label("Installed", systemImage: "checkmark.circle.fill")
+            Label(localized("Installed"), systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         case .updateAvailable(let latest):
             Label("Update Available (v\(latest))", systemImage: "arrow.up.circle.fill")
                 .foregroundStyle(.orange)
         case .notFound:
-            Label("Not Found", systemImage: "exclamationmark.triangle.fill")
+            Label(localized("Not Found"), systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
         }
     }
@@ -168,11 +168,11 @@ public struct CommandLineToolsSettingsView: View {
     private var primaryInstallButtonTitle: String {
         switch model.toolInstallState {
         case .notFound:
-            return "Install MKVToolNix"
+            return localized("Install MKVToolNix")
         case .updateAvailable(let latest):
             return "Update to v\(latest)"
         case .installed:
-            return "Reinstall / Verify Tools"
+            return localized("Reinstall / Verify Tools")
         }
     }
 
@@ -185,7 +185,7 @@ public struct CommandLineToolsSettingsView: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
         } else {
-            Label("Not Found", systemImage: "xmark.circle")
+            Label(localized("Not Found"), systemImage: "xmark.circle")
                 .font(.caption)
                 .foregroundStyle(.red)
         }

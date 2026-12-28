@@ -4,6 +4,7 @@ import PackageDescription
 
 let package = Package(
     name: "ReInviska",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v26)
     ],
@@ -21,6 +22,7 @@ let package = Package(
         .target(
             name: "ReInviskaCore",
             path: "Sources/ReInviskaCore",
+            resources: [.process("Resources")],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

@@ -7,15 +7,15 @@ struct SelectionPresetsMenu: View {
 
     var body: some View {
         let presets = model.preferences.savedSelectionPresets
-        Menu("Presets", systemImage: "bookmark") {
+        Menu(localized("Presets"), systemImage: "bookmark") {
             if !presets.isEmpty {
-                Section("Apply to All Files") {
+                Section(localized("Apply to All Files")) {
                     ForEach(presets) { preset in
                         Button(preset.name) { model.applySelectionPreset(id: preset.id) }
                             .disabled(model.files.isEmpty)
                     }
                 }
-                Menu("Auto-Apply to New Files") {
+                Menu(localized("Auto-Apply to New Files")) {
                     Picker("Preset", selection: Binding(
                         get: { model.activeAutoApplySelectionPreset?.id },
                         set: { model.setAutoApplySelectionPreset(id: $0) }
@@ -27,18 +27,18 @@ struct SelectionPresetsMenu: View {
                     }
                     .pickerStyle(.inline)
                 }
-                Menu("Delete Preset…") {
+                Menu(localized("Delete Preset…")) {
                     ForEach(presets) { preset in
                         Button(preset.name) { deletion = preset }
                     }
                 }
                 Divider()
             }
-            Button("New Selection Preset…") { creating = true }
+            Button(localized("New Selection Preset…")) { creating = true }
         }
         .fixedSize()
         .controlSize(.small)
-        .help("Selection Presets")
+        .help(localized("Selection Presets"))
         .sheet(isPresented: $creating) {
             NewSelectionPresetView(model: model).reInviskaTheme(model)
         }

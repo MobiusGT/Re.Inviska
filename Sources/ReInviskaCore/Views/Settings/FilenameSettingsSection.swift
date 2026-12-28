@@ -5,13 +5,13 @@ struct FilenameSettingsSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Section("Filenames") {
-            Picker("Filename Style", selection: $preferences.filenameStyle) {
+        Section(localized("Filenames")) {
+            Picker(localized("Filename Style"), selection: $preferences.filenameStyle) {
                 ForEach(FilenameStyle.allCases) { style in
                     Text(style.displayName).tag(style)
                 }
             }
-            Picker("Language Code Format", selection: $preferences.languageCodeFormat) {
+            Picker(localized("Language Code Format"), selection: $preferences.languageCodeFormat) {
                 ForEach(LanguageCodeFormat.allCases) { format in
                     Text(format.displayName).tag(format)
                 }
@@ -20,8 +20,8 @@ struct FilenameSettingsSection: View {
             VStack(alignment: .leading, spacing: 10) {
                 if preferences.filenameStyle.isBuiltInPreset {
                     VStack(alignment: .leading, spacing: 10) {
-                        Toggle("Include track name", isOn: $preferences.includeTrackNameInFilenames)
-                        Toggle("Append .forced to forced tracks", isOn: $preferences.appendForcedTag)
+                        Toggle(localized("Include track name"), isOn: $preferences.includeTrackNameInFilenames)
+                        Toggle(localized("Append .forced to forced tracks"), isOn: $preferences.appendForcedTag)
                     }
                     .transition(disclosure)
                 }
@@ -53,8 +53,8 @@ private struct MediaServerTags: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
-            Toggle("Include SDH tag", isOn: $preferences.includeSDHTag)
-            Picker("SDH tag style", selection: $preferences.sdhTagStyle) {
+            Toggle(localized("Include SDH tag"), isOn: $preferences.includeSDHTag)
+            Picker(localized("SDH tag style"), selection: $preferences.sdhTagStyle) {
                 ForEach(MediaServerSDHTagStyle.allCases) { style in
                     Text(style.displayName).tag(style)
                 }
@@ -64,8 +64,8 @@ private struct MediaServerTags: View {
             Text("Without a language code, .hi falls back to .sdh.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Toggle("Include .commentary tag", isOn: $preferences.includeCommentaryTag)
-            Toggle("Include .default tag", isOn: $preferences.includeDefaultTag)
+            Toggle(localized("Include .commentary tag"), isOn: $preferences.includeCommentaryTag)
+            Toggle(localized("Include .default tag"), isOn: $preferences.includeDefaultTag)
         }
     }
 }
@@ -78,14 +78,14 @@ private struct TemplateEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Custom template")
+                Text(localized("Custom template"))
                 Spacer()
-                Button("Reset Default") {
+                Button(localized("Reset Default")) {
                     FilenameTemplateEditing.reset(&template, selection: &selection)
                 }
                 .disabled(template == ExtractionPreferences.defaultCustomFilenameTemplate)
             }
-            TextField("Custom template", text: $template, selection: $selection)
+            TextField(localized("Custom template"), text: $template, selection: $selection)
                 .labelsHidden()
                 .font(.system(.body, design: .monospaced))
                 .controlSize(.regular)
@@ -145,7 +145,7 @@ struct FilenamePreviewRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("Preview")
+            Text(localized("Preview"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             ForEach(Self.samples(for: preferences.filenameStyle)) { track in

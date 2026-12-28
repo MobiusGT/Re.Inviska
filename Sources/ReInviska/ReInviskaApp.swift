@@ -78,8 +78,8 @@ struct ReInviskaApp: App {
     }
 
     var body: some Scene {
-        Window(AppConstants.appDisplayName, id: "main") {
-            MainWindowView(model: model)
+        Window(AppConstants.appDisplayName, id: demoOptions.isDemoMode ? "demo-main" : "main") {
+            MainWindowView(model: model, demoOptions: demoOptions)
                 .reInviskaTheme(model)
                 .modifier(DemoSettingsLauncher(model: model, tab: demoOptions.settingsTab))
                 .onAppear {
@@ -89,7 +89,7 @@ struct ReInviskaApp: App {
                     }
                 }
         }
-        .defaultSize(width: 960, height: 620)
+        .defaultSize(width: 960, height: demoOptions.isDemoMode ? 780 : 620)
         .commands {
             ReInviskaCommands(
                 model: model,

@@ -6,6 +6,8 @@ import Foundation
 /// - `--demo-settings[=<tab>]` (only with `--demo-mode`): also open Settings on launch, at
 ///   `preferences` (default) or `commandLineTools` (`SettingsTab` raw values).
 /// - `--demo-scroll-bottom` (only with `--demo-mode`): show the bottom of Preferences.
+/// - `--demo-modern-progress` / `--demo-header-editor`: preview the tray or editor without running tools.
+/// - `--demo-log`: open the short, offline extraction log.
 public struct DemoLaunchOptions: Equatable, Sendable {
     public static let demoModeArgument = "--demo-mode"
     public static let demoSettingsArgument = "--demo-settings"
@@ -15,6 +17,9 @@ public struct DemoLaunchOptions: Equatable, Sendable {
     /// Settings tab to open on launch; always `nil` outside demo mode.
     public let settingsTab: SettingsTab?
     public let scrollSettingsToBottom: Bool
+    public let showModernProgress: Bool
+    public let showHeaderEditor: Bool
+    public let showLog: Bool
 
     public init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         let isDemoMode = arguments.contains(Self.demoModeArgument)
@@ -31,19 +36,22 @@ public struct DemoLaunchOptions: Equatable, Sendable {
         }
         self.isDemoMode = isDemoMode
         self.settingsTab = tab
+        showHeaderEditor = isDemoMode && tab == nil && arguments.contains("--demo-header-editor")
+        showLog = isDemoMode && tab == nil && !showHeaderEditor && arguments.contains("--demo-log")
+        showModernProgress = isDemoMode && tab == nil && !showHeaderEditor && !showLog && arguments.contains("--demo-modern-progress")
         self.scrollSettingsToBottom = isDemoMode && arguments.contains(Self.demoScrollBottomArgument)
     }
 }
 
 /// Deterministic, offline fixture for `--demo-mode`: four generic sample files (no copyrighted titles),
-/// tilde-abbreviated paths only, mocked App-Managed MKVToolNix v99.0, dark appearance with the teal
-/// accent, and a pre-checked selection that fills both Batch Extract sections.
+/// tilde-abbreviated paths only, mocked App-Managed MKVToolNix v104.0, dark appearance with the teal
+/// accent, and a pre-checked selection that fills all Batch Extract sections.
 ///
 /// Building it makes no network calls, spawns no processes, and neither reads nor writes the user's
 /// files or preferences (`UserDefaults` is in-memory). Paths are display-only `file:~/…` URLs.
 public enum DemoSnapshotData {
-    public static let appVersion = "1.1.0"
-    public static let toolVersion = "99.0"
+    public static let appVersion = "1.2.0"
+    public static let toolVersion = "104.0.0"
     public static let sourceDirectoryPath = "~/Movies/Samples"
     public static let outputDirectoryPath = "~/Movies/Extracted"
     public static let managedToolsDirectoryPath = "~/Library/Application Support/ReInviska/MKVToolNix.app/Contents/MacOS"
@@ -73,14 +81,27 @@ public enum DemoSnapshotData {
         if let first = files.first {
             model.selectedFileIDs = [first.id]
         }
+        model.logs = [
+            LogEntry(id: fixedID(20), timestamp: referenceDate, level: .info, message: "Loaded 4 sample files."),
+            LogEntry(id: fixedID(21), timestamp: referenceDate, level: .info, message: "Ready to extract selected tracks and attachments.")
+        ]
         return model
     }
 
-    /// Dark appearance, teal accent, every other preference at its v1.1.0 default.
+    /// Show media-server naming and a saved preset without changing first-launch defaults.
     public static var preferences: ExtractionPreferences {
         var preferences = ExtractionPreferences()
         preferences.appearance = .dark
         preferences.accentColor = .teal
+        preferences.filenameStyle = .mediaServer
+        preferences.languageCodeFormat = .iso639_1
+        preferences.includeSDHTag = true
+        preferences.includeCommentaryTag = true
+        preferences.progressBarStyle = .modern
+        preferences.savedSelectionPresets = [
+            SelectionPreset(id: fixedID(10), name: "English subtitles and fonts",
+                            rules: [SelectionRule(trackType: .subtitles, language: "en")], selectAttachments: true)
+        ]
         return preferences
     }
 
@@ -88,6 +109,7 @@ public enum DemoSnapshotData {
         ToolDiscoveryResult(
             mkvmergeURL: displayFileURL("\(managedToolsDirectoryPath)/mkvmerge"),
             mkvextractURL: displayFileURL("\(managedToolsDirectoryPath)/mkvextract"),
+            mkvpropeditURL: displayFileURL("\(managedToolsDirectoryPath)/mkvpropedit"),
             source: .appManaged,
             installedVersion: toolVersion,
             mkvmergeVersionLine: "mkvmerge v\(toolVersion) ('Demo Snapshot') 64-bit",
@@ -105,15 +127,20 @@ public enum DemoSnapshotData {
                 fileName: "Sample_Feature_4K_HDR.mkv",
                 tracks: [
                     MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC/H.265/MPEG-H", codecID: "V_MPEGH/ISO/HEVC",
-                             trackName: "Feature 2160p HDR10", language: "und", isDefault: true),
+                             trackName: "HDR10", language: "und", isDefault: true, trackNumber: 1,
+                             pixelDimensions: "3840x2160", defaultDuration: 41_708_333, tagBPS: 42_000_000),
                     MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "TrueHD Atmos", codecID: "A_TRUEHD",
-                             trackName: "English 7.1", language: "eng", languageIETF: "en", isDefault: true, isSelected: true),
+                             trackName: "Surround mix", language: "eng", languageIETF: "en", isDefault: true, isOriginal: true,
+                             trackNumber: 2, tagNumberOfBytes: 850_000_000, audioChannels: 8, audioSamplingFrequency: 48_000, isSelected: true),
                     MKVTrack(id: 2, type: .audio, typeIndex: 2, codec: "E-AC-3", codecID: "A_EAC3",
-                             trackName: "Japanese 5.1", language: "jpn", languageIETF: "ja"),
+                             trackName: "Studio notes", language: "jpn", languageIETF: "ja", isCommentary: true,
+                             trackNumber: 3, audioChannels: 2, audioSamplingFrequency: 48_000, tagBPS: 192_000),
                     MKVTrack(id: 3, type: .subtitles, typeIndex: 1, codec: "SubRip/SRT", codecID: "S_TEXT/UTF8",
-                             trackName: "English Full", language: "eng", languageIETF: "en", isDefault: true, isSelected: true),
+                             trackName: "Full captions", language: "eng", languageIETF: "en", isDefault: true, isHearingImpaired: true,
+                             trackNumber: 4, tagNumberOfBytes: 96_000, isSelected: true),
                     MKVTrack(id: 4, type: .subtitles, typeIndex: 2, codec: "HDMV PGS", codecID: "S_HDMV/PGS",
-                             trackName: "English Signs", language: "eng", languageIETF: "en", isForced: true, isSelected: true)
+                             trackName: "Signs", language: "eng", languageIETF: "en", isForced: true,
+                             trackNumber: 5, tagNumberOfBytes: 5_000_000, isSelected: true)
                 ],
                 chaptersCount: 12,
                 extractChapters: true
@@ -123,15 +150,17 @@ public enum DemoSnapshotData {
                 fileName: "Open_Short_AV1_Demo.mkv",
                 tracks: [
                     MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "AV1", codecID: "V_AV1",
-                             trackName: "Short 1080p", language: "und", isDefault: true),
+                             trackName: "Short film", language: "und", isDefault: true,
+                             pixelDimensions: "1920x1080", defaultDuration: 40_000_000, tagBPS: 6_000_000),
                     MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "Opus", codecID: "A_OPUS",
-                             trackName: "Japanese Stereo", language: "jpn", languageIETF: "ja", isDefault: true, isSelected: true),
+                             trackName: "Stereo mix", language: "jpn", languageIETF: "ja", isDefault: true, isOriginal: true,
+                             tagNumberOfBytes: 42_000_000, audioChannels: 2, audioSamplingFrequency: 48_000, isSelected: true),
                     MKVTrack(id: 2, type: .audio, typeIndex: 2, codec: "Opus", codecID: "A_OPUS",
-                             trackName: "English Stereo", language: "eng", languageIETF: "en"),
+                             trackName: "Stereo", language: "eng", languageIETF: "en"),
                     MKVTrack(id: 3, type: .subtitles, typeIndex: 1, codec: "SubStationAlpha", codecID: "S_TEXT/ASS",
-                             trackName: "English Dialogue", language: "eng", languageIETF: "en", isDefault: true, isSelected: true),
+                             trackName: "Dialogue", language: "eng", languageIETF: "en", isDefault: true, isSelected: true),
                     MKVTrack(id: 4, type: .subtitles, typeIndex: 2, codec: "SubStationAlpha", codecID: "S_TEXT/ASS",
-                             trackName: "English Signs & Songs", language: "eng", languageIETF: "en", isForced: true, isSelected: true)
+                             trackName: "Signs & Songs", language: "eng", languageIETF: "en", isForced: true, isSelected: true)
                 ],
                 hasTags: true,
                 attachments: [
@@ -145,11 +174,13 @@ public enum DemoSnapshotData {
                 fileName: "Concert_Surround_Test.mka",
                 tracks: [
                     MKVTrack(id: 0, type: .audio, typeIndex: 1, codec: "FLAC", codecID: "A_FLAC",
-                             trackName: "Concert 5.1 Lossless", language: "eng", languageIETF: "en", isDefault: true, isSelected: true),
+                             trackName: "Concert 5.1 Lossless", language: "eng", languageIETF: "en", isDefault: true,
+                             tagNumberOfBytes: 358_000_000, audioChannels: 6, audioSamplingFrequency: 96_000, isSelected: true),
                     MKVTrack(id: 1, type: .audio, typeIndex: 2, codec: "DTS", codecID: "A_DTS",
                              trackName: "Concert 5.1 Core", language: "eng", languageIETF: "en")
                 ],
-                chaptersCount: 8
+                chaptersCount: 8,
+                isExpanded: false
             ),
             makeFile(
                 index: 4,
@@ -158,13 +189,31 @@ public enum DemoSnapshotData {
                     MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "VP9", codecID: "V_VP9",
                              trackName: "Clip 1080p", language: "und", isDefault: true),
                     MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "Opus", codecID: "A_OPUS",
-                             trackName: "English Stereo", language: "eng", languageIETF: "en", isDefault: true),
+                             trackName: "Stereo", language: "eng", languageIETF: "en", isDefault: true),
                     MKVTrack(id: 2, type: .subtitles, typeIndex: 1, codec: "WebVTT", codecID: "S_TEXT/WEBVTT",
                              trackName: "English Captions", language: "eng", languageIETF: "en")
                 ],
                 isExpanded: false
             )
         ]
+    }
+
+    /// Feed the real weighted meters a frozen run without launching an extraction or a timer.
+    @MainActor
+    static func showProgress(in model: AppViewModel) {
+        guard model.isDemoSnapshotMode, model.files.count >= 3 else { return }
+        let files = model.files
+        model.configureProgressSessionForTesting(
+            weights: [files[0].id: 560_000_000, files[1].id: 250_000_000, files[2].id: 190_000_000], startedAt: referenceDate
+        )
+        model.batchRunState = .running
+        model.totalFilesInBatch = 3
+        model.currentFileIndex = 2
+        model.currentFileName = files[1].fileName
+        let fraction = 0.44
+        model.updateWorkerProgress(fileID: files[0].id, fraction: 1)
+        model.updateWorkerProgress(fileID: files[1].id, fraction: fraction)
+        model.currentFileProgress = fraction
     }
 
     // MARK: - Builders

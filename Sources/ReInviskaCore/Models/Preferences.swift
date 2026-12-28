@@ -295,6 +295,7 @@ public enum UserDefaultsKey {
     public static let allowConcurrentSSDExtraction = "preferences.allowConcurrentSSDExtraction"
     public static let restoreFileListAtRelaunch = "preferences.restoreFileListAtRelaunch"
     public static let sendCompletionNotification = "preferences.sendCompletionNotification"
+    public static let wrapRawStreamsInPlayableContainer = "preferences.wrapRawStreamsInPlayableContainer"
 
     // v1.2.0 state (Wave 3A relaunch file-list persistence)
     public static let persistedFileListPaths = "state.persistedFileListPaths"
@@ -365,6 +366,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
     public var allowConcurrentSSDExtraction: Bool
     public var restoreFileListAtRelaunch: Bool
     public var sendCompletionNotification: Bool
+    public var wrapRawStreamsInPlayableContainer: Bool
 
     public init(
         autoExpandFiles: Bool = true,
@@ -400,7 +402,8 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         modernProgressDismissOnAddFiles: Bool = true,
         allowConcurrentSSDExtraction: Bool = true,
         restoreFileListAtRelaunch: Bool = false,
-        sendCompletionNotification: Bool = false
+        sendCompletionNotification: Bool = false,
+        wrapRawStreamsInPlayableContainer: Bool = false
     ) {
         self.autoExpandFiles = autoExpandFiles
         self.rememberOutputDirectory = rememberOutputDirectory
@@ -436,6 +439,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         self.allowConcurrentSSDExtraction = allowConcurrentSSDExtraction
         self.restoreFileListAtRelaunch = restoreFileListAtRelaunch
         self.sendCompletionNotification = sendCompletionNotification
+        self.wrapRawStreamsInPlayableContainer = wrapRawStreamsInPlayableContainer
     }
 
     // MARK: - Modern Progress Master-Switch Helpers
@@ -509,6 +513,7 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
         case allowConcurrentSSDExtraction
         case restoreFileListAtRelaunch
         case sendCompletionNotification
+        case wrapRawStreamsInPlayableContainer
     }
 
     /// Lenient decoding: a missing key (older payload) or an unknown enum raw value
@@ -556,7 +561,8 @@ public struct ExtractionPreferences: Equatable, Codable, Sendable {
             modernProgressDismissOnAddFiles: value(.modernProgressDismissOnAddFiles, defaults.modernProgressDismissOnAddFiles),
             allowConcurrentSSDExtraction: value(.allowConcurrentSSDExtraction, defaults.allowConcurrentSSDExtraction),
             restoreFileListAtRelaunch: value(.restoreFileListAtRelaunch, defaults.restoreFileListAtRelaunch),
-            sendCompletionNotification: value(.sendCompletionNotification, defaults.sendCompletionNotification)
+            sendCompletionNotification: value(.sendCompletionNotification, defaults.sendCompletionNotification),
+            wrapRawStreamsInPlayableContainer: value(.wrapRawStreamsInPlayableContainer, defaults.wrapRawStreamsInPlayableContainer)
         )
     }
 }
@@ -629,7 +635,8 @@ extension ExtractionPreferences {
             modernProgressDismissOnAddFiles: bool(UserDefaultsKey.modernProgressDismissOnAddFiles, fallback.modernProgressDismissOnAddFiles),
             allowConcurrentSSDExtraction: bool(UserDefaultsKey.allowConcurrentSSDExtraction, fallback.allowConcurrentSSDExtraction),
             restoreFileListAtRelaunch: bool(UserDefaultsKey.restoreFileListAtRelaunch, fallback.restoreFileListAtRelaunch),
-            sendCompletionNotification: bool(UserDefaultsKey.sendCompletionNotification, fallback.sendCompletionNotification)
+            sendCompletionNotification: bool(UserDefaultsKey.sendCompletionNotification, fallback.sendCompletionNotification),
+            wrapRawStreamsInPlayableContainer: bool(UserDefaultsKey.wrapRawStreamsInPlayableContainer, fallback.wrapRawStreamsInPlayableContainer)
         )
     }
 
@@ -675,6 +682,7 @@ extension ExtractionPreferences {
         defaults.set(allowConcurrentSSDExtraction, forKey: UserDefaultsKey.allowConcurrentSSDExtraction)
         defaults.set(restoreFileListAtRelaunch, forKey: UserDefaultsKey.restoreFileListAtRelaunch)
         defaults.set(sendCompletionNotification, forKey: UserDefaultsKey.sendCompletionNotification)
+        defaults.set(wrapRawStreamsInPlayableContainer, forKey: UserDefaultsKey.wrapRawStreamsInPlayableContainer)
     }
 }
 

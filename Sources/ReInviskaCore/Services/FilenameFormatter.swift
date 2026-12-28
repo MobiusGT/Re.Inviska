@@ -181,8 +181,7 @@ public enum FilenameFormatter: Sendable {
         }
     }
 
-    /// Returns the effective output file extension for `track`, taking `preferences.subtitleConversionFormat`
-    /// into account for convertible text subtitle tracks while leaving all other tracks unchanged.
+    /// Shared by extraction planning and live previews, including opt-in conversions and wrapping.
     public static func effectiveTrackExtension(
         for track: MKVTrack,
         preferences: ExtractionPreferences
@@ -195,7 +194,9 @@ public enum FilenameFormatter: Sendable {
            ) {
             return converted
         }
-        return rawExt
+        return StreamContainerWrapper.targetExtension(
+            forCodecID: track.codecID, enabled: preferences.wrapRawStreamsInPlayableContainer
+        ) ?? rawExt
     }
 
     private static func inviskaClassicTrackFilename(
@@ -472,9 +473,14 @@ public enum FilenameFormatter: Sendable {
             dotSafe = cleaned
         }
 
+        // A template may place {ext} inside its stem. A wrapped file still needs a playable suffix.
+        let container = StreamContainerWrapper.targetExtension(
+            forCodecID: track.codecID, enabled: preferences.wrapRawStreamsInPlayableContainer
+        )
+        let suffix = container.map { dotSafe.hasSuffix(".\($0)") ? "" : ".\($0)" } ?? ""
         return containedOutputURL(
             in: templateContainmentDirectory,
-            fileName: dotSafe,
+            fileName: dotSafe + suffix,
             fallbackFileName: fallbackName
         ).lastPathComponent
     }

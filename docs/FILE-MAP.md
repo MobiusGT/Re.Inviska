@@ -6,7 +6,7 @@
 
 ## Subsystem maps
 
-- [Services](Services/FILE-MAP.md) covers inspection, extraction, header editing, tools, conversion and system services.
+- [Services](Services/FILE-MAP.md) covers inspection, extraction, header editing, tools, conversion, `StreamContainerWrapper.swift` passthrough and system services.
 - [Views](Views/FILE-MAP.md) covers the main window, sheets, Settings, lists and reusable controls.
 
 ## Core, tests and distribution
@@ -31,7 +31,7 @@
 | Support | `Sources/ReInviskaCore/Support/ThemeStyling.swift` | `AppAppearance.colorScheme`, `AppAccentColor.tintColor` (teal `#5E9A8E`), `AppThemeController`, `.reInviskaTheme(_:)`, `ThemeMotion`, `ChromeTint` |
 | Support | `Sources/ReInviskaCore/Support/DemoSnapshotData.swift` | `DemoLaunchOptions`, `DemoSnapshotData.makeDemoViewModel()`: offline dark-mode fixture (in-memory defaults, stub update transport, `~/` paths only) |
 | Test | `Tests/ReInviskaCoreTests/FilenameFormatterTests.swift` | Naming, ISO 639-1, Media Server SDH/commentary/default + `.hi` guard, custom filename templates, sanitization/containment, Unicode/RLO/NFD-NFC checks, v1.1/v1.2 preferences & subfolder suites |
-| Test | `Tests/ReInviskaCoreTests/MKVExtractRunnerTests.swift` | `MKVExtractRunnerTests` (`.serialized`: process, e2e including synthetic in-place header smoke test, Wave 2B staged conversion/batch dedup/ASS missing-font integration), `ParallelMKVExtractRunnerTests` (pure `resolvePlan` / `resolveBatchPlans` cross-file VobSub & conversion collision safety, `--raw`, link guards, APFS folding, `shellEscapedCommand`) |
+| Test | `Tests/ReInviskaCoreTests/MKVExtractRunnerTests.swift` | `MKVExtractRunnerTests` (`.serialized`: process, e2e including synthetic in-place header smoke test, staged conversion, batch dedup, ASS missing-font checks, single-pass AAC/video wrapping), `ParallelMKVExtractRunnerTests` (pure `resolvePlan` / `resolveBatchPlans` cross-file VobSub & conversion collision safety, `--raw`, link guards, APFS folding, `shellEscapedCommand`) |
 | Test | `Tests/ReInviskaCoreTests/VolumeStorageServiceTests.swift` | SSD (`local && internal`) → 2, external/network/mixed/disabled → 1, non-file URLs, prospective directory ancestor resolution |
 | Test | `Tests/ReInviskaCoreTests/ModernProgressStateTests.swift` | Style snapshotting mid-run, millisecond hover-pause/resume delay seam, click-outside & add-files first-trigger-wins, error/cancel pinning, manual-dismiss master-switch invariant |
 | Test | `Tests/ReInviskaCoreTests/FontInstallerServiceTests.swift` | Temp-dir copy/sanitization + registrar invocation, non-font rejection, symlink/hard-link/containment guards, skip/autoRename/overwrite & identical collisions |
@@ -39,11 +39,12 @@
 | Test | `Tests/ReInviskaCoreTests/ASSFontAnalyzerTests.swift` | `[V4+ Styles]`/`[V4 Styles]`, `@` prefix, `\fn`/`\r`/`\p` walking, `Comment:` exclusion, UTF-8/UTF-16 BOM, real CoreText read-only descriptors & fallback stems, missing-font sorting |
 | Test | `Tests/ReInviskaCoreTests/FontDeduplicatorTests.swift` | Font extension/MIME classification, multi-chunk streaming SHA-256, identical-byte dedup, distinct-byte collision policies, pre-existing identical reuse, symlink/hard-link/containment guards |
 | Test | `Tests/ReInviskaCoreTests/ChapterConverterTests.swift` | Nested `<ChapterAtom>` XML parsing, `.ffmetadata` escaping/END fallback, YouTube `<1h`/`>=1h`, Podcast 2.0 JSON v1.2.0, CUE 75fps/escaping, malformed/empty XML, chapter filenames |
+| Test | `Tests/ReInviskaCoreTests/StreamContainerWrapperTests.swift` | Opt-in mappings, ADTS / Annex B, timestamps and B-frame ordering, decoded AAC/ALAC and AVC/HEVC round trips, failure and cancellation cleanup |
 | Test | `Tests/ReInviskaCoreTests/SubtitleConverterTests.swift` | `targetExtension` bitmap/same-format guards, SRT ↔ WebVTT (`NOTE`/`STYLE`/`REGION`/cue-settings/`MM:SS.mmm`), ASS/SSA → SRT/WebVTT (tag/drawing strip, `\N`/`\h`, BOM, stable sort) |
 | Test | `Tests/ReInviskaCoreTests/AppViewModelTests.swift` | `TrackPropertyViewModelTests` (edit guards, re-inspection, selection, batch rows and pre-flight), view-model flows with isolated `UserDefaults(suiteName:)`; Wave 1–3 preferences, Batch Extract rows, SelectionPreset CRUD/auto-apply, pre-flight & byte-weighted progress/ETA, 2-file concurrent SSD extraction, retry failed, log export, relaunch persistence, drag export, `ExtractWithPresetIntent`, update throttle, copyable command |
 | Test | `Tests/ReInviskaCoreTests/SelectionPresetTests.swift` | `SelectionRule` language/codec/flag/substring/invalid-regex safety, `SelectionPreset` matching/application/Codable, `MKVTrack.normalizedCodecLabel` & `BatchCodecKey` / `BatchLanguageFlagKey` agreement |
 | Test | `Tests/ReInviskaCoreTests/AppUpdateServiceTests.swift` | Offline stub transport: tag parsing, version compare, 512 KB cap, host/redirect pinning, `html_url` validation |
-| Test | `Tests/ReInviskaCoreTests/SettingsTests.swift` | Unset and saved accent, chapter output mapping, Unicode template edits, Classic, Media Server and Custom Template previews |
+| Test | `Tests/ReInviskaCoreTests/SettingsTests.swift` | Unset and saved accent, opt-in stream wrapping persistence, chapter output mapping, Unicode template edits, Classic, Media Server and Custom Template previews |
 | Test | `Tests/ReInviskaCoreTests/DemoSnapshotDataTests.swift` | Demo fixture richness, no absolute home-directory paths, offline guards, launch flags, theme mapping |
 | Test | `Tests/ReInviskaCoreTests/MKVMergeInspectorTests.swift` | `mkvmerge -J` decoding: track number, all 7 Matroska flags, `enabled_track`, rich string/int metadata, VFW `WVC1` FourCC |
 | Test | `Tests/ReInviskaCoreTests/MKVPropEditRunnerTests.swift` | Four-field allowlist, selector and diff accuracy, language validation, command quoting, file guards, cancellation and error isolation |

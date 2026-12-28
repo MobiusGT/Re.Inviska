@@ -563,6 +563,100 @@ struct MKVExtractRunnerTests {
         #expect(ProcessRunner.activeProcessCount == 0)
     }
 
+    @Test("Wrap real MKVToolNix video and AAC in a single pass", arguments: [false, true])
+    func realStreamWrapping(_ hevc: Bool) async throws {
+        let tools = await ToolDiscoveryService().discover(configuration: ToolDiscoveryConfiguration())
+        guard let merge = tools.mkvmergeURL, let extract = tools.mkvextractURL else { return }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dir) }
+        let out = dir.appendingPathComponent("out", isDirectory: true)
+        let source = dir.appendingPathComponent("Test.mkv")
+        let video = dir.appendingPathComponent(hevc ? "test.h265" : "test.h264")
+        try StreamContainerWrapperTests.video(hevc: hevc).write(to: video)
+        let audio = dir.appendingPathComponent("test.aac")
+        var packets = Data()
+        for _ in 0..<20 { packets += StreamContainerWrapperTests.aac }
+        try packets.write(to: audio)
+        let mux = try await ProcessRunner.runAndCapture(
+            executableURL: merge, arguments: ["-o", source.path, "--default-duration", "0:25fps", video.path, audio.path]
+        )
+        try #require(mux.exitCode <= 1)
+        let tracks = [
+            MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "Video",
+                     codecID: hevc ? "V_MPEGH/ISO/HEVC" : "V_MPEG4/ISO/AVC", defaultDuration: 40_000_000),
+            MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "AAC", codecID: "A_AAC")
+        ]
+        let plan = ExtractionPlan(
+            sourceURL: source, outputDirectory: out, selectedTracks: tracks, extractTimecodes: hevc,
+            extractCues: false, extractChapters: false, extractTags: false, extractCuesheet: false,
+            selectedAttachments: [], preferences: ExtractionPreferences(
+                existingFileBehavior: hevc ? .overwrite : .autoRename, wrapRawStreamsInPlayableContainer: true
+            )
+        )
+        let resolved = MKVExtractRunner.resolvePlan(plan)
+        let wrapped = try #require(resolved.streamWraps.first)
+        if hevc {
+            try fm.createDirectory(at: out, withIntermediateDirectories: false)
+            try Data("old".utf8).write(to: wrapped.destinationURL)
+        }
+        let messages = LockedLines()
+        let result = try await MKVExtractRunner().extractDetailed(plan: plan, resolved: resolved, mkvextractURL: extract) {
+            if case .info(let text) = $0 { messages.append(text) }
+        }
+        #expect(messages.snapshot().filter { $0.hasPrefix("Wrapped track") }.count == 2)
+        #expect(result.outcome == .succeeded)
+        #expect(result.summary.convertedOutputsCount == 2)
+        let files = try fm.contentsOfDirectory(atPath: out.path)
+        #expect(files.sorted() == resolved.outputFiles.map(\.lastPathComponent).sorted())
+        if hevc {
+            let timestamps = try String(contentsOf: #require(wrapped.timestampsDestination), encoding: .utf8)
+            #expect(try StreamContainerWrapper.parseTimestamps(timestamps).count >= 9)
+        } else {
+            #expect(files.count == 2)
+        }
+        try await StreamContainerWrapperTests.checkVideo(wrapped.destinationURL)
+    }
+
+    @Test("Failed wrapping preserves an existing file, removes staging, and refuses links before launch")
+    func wrappingOverwriteSafety() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let out = dir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: out, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let mock = dir.appendingPathComponent("mock")
+        try Self.writeMockMKVExtract(at: mock, assPayload: "invalid AAC", chaptersXMLPayload: "", attachmentPayloads: [:])
+        let plan = ExtractionPlan(
+            sourceURL: dir.appendingPathComponent("Test.mkv"), outputDirectory: out,
+            selectedTracks: [MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "AAC", codecID: "A_AAC")],
+            extractTimecodes: false, extractCues: false, extractChapters: false, extractTags: false,
+            extractCuesheet: false, selectedAttachments: [],
+            preferences: ExtractionPreferences(existingFileBehavior: .overwrite, wrapRawStreamsInPlayableContainer: true)
+        )
+        let resolved = MKVExtractRunner.resolvePlan(plan)
+        let destination = try #require(resolved.outputFiles.first)
+        let prior = Data("keep this".utf8)
+        try prior.write(to: destination)
+        let runner = MKVExtractRunner()
+        let result = try await runner.extractDetailed(plan: plan, resolved: resolved, mkvextractURL: mock) { _ in }
+        guard case .failed = result.outcome else {
+            Issue.record("Expected a failed wrap, got \(result.outcome)")
+            return
+        }
+        #expect(result.convertedOutputsCount == 0)
+        #expect(try Data(contentsOf: destination) == prior)
+        #expect(try fm.contentsOfDirectory(atPath: out.path) == [destination.lastPathComponent])
+        let outside = dir.appendingPathComponent("outside")
+        try fm.moveItem(at: destination, to: outside)
+        try fm.createSymbolicLink(at: destination, withDestinationURL: outside)
+        await #expect(throws: MKVExtractRunnerError.unsafeOutputFile(path: destination.path)) {
+            _ = try await runner.extractDetailed(plan: plan, resolved: resolved, mkvextractURL: mock) { _ in }
+        }
+        #expect(try Data(contentsOf: outside) == prior)
+    }
+
     // MARK: - v1.2.0 Wave 2B Runner & Batch Integration Tests
 
     /// Creates a deterministic mock `mkvextract` executable that inspects CLI arguments and writes
@@ -967,6 +1061,52 @@ struct ParallelMKVExtractRunnerTests {
             selectedAttachments: attachments,
             preferences: preferences
         )
+    }
+
+    @Test("Wrapped paths participate in reservations, collision policy and timestamp staging",
+          arguments: [ExistingFileBehavior.skip, .autoRename, .overwrite])
+    func wrappedDestinations(_ behavior: ExistingFileBehavior) throws {
+        let tracks = [
+            MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "AVC", codecID: "V_MPEG4/ISO/AVC"),
+            MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "ALAC", codecID: "A_ALAC"),
+            MKVTrack(id: 2, type: .audio, typeIndex: 2, codec: "FLAC", codecID: "A_FLAC")
+        ]
+        var prefs = ExtractionPreferences(existingFileBehavior: behavior)
+        let raw = MKVExtractRunner.resolvePlan(Self.plan(tracks: tracks, preferences: prefs), fileExists: { _ in false })
+        #expect(!raw.needsStaging && !raw.arguments.contains("timestamps_v2"))
+        #expect(raw.outputFiles.map(\.pathExtension) == ["h264", "caf", "flac"])
+        prefs.wrapRawStreamsInPlayableContainer = true
+        let plan = Self.plan(tracks: tracks, preferences: prefs)
+        let commands = MKVExtractRunner.resolveBatchPlans([plan, plan]) { _ in false }
+        let first = commands[0]
+        #expect(first.outputFiles.map(\.pathExtension) == ["mp4", "m4a", "flac"])
+        #expect(first.streamWraps.map(\.rawURL.pathExtension) == ["h264", "caf"])
+        #expect(first.needsStaging)
+        #expect(commands[1].collisionCount == 3)
+        #expect(Set(commands[1].outputFiles).isDisjoint(with: first.outputFiles))
+        let video = try #require(first.streamWraps.first)
+        let times = try #require(video.timestampsURL)
+        #expect(first.arguments.suffix(2) == ["timestamps_v2", "0:\(times.path)"])
+        #expect(video.timestampsDestination == nil)
+        #expect(times.deletingLastPathComponent() == video.rawURL.deletingLastPathComponent())
+        let collision = MKVExtractRunner.resolvePlan(plan) { ["mp4", "m4a"].contains($0.pathExtension)
+            && !$0.lastPathComponent.contains("(1)") }
+        #expect(collision.collisionCount == 2)
+        switch behavior {
+        case .skip:
+            #expect(!collision.needsStaging && !collision.arguments.contains("timestamps_v2"))
+            #expect(collision.skippedFiles == Array(first.outputFiles.prefix(2)))
+        case .autoRename:
+            #expect(collision.streamWraps.allSatisfy { $0.destinationURL.lastPathComponent.contains("(1)") })
+        case .overwrite:
+            #expect(collision.outputFiles == first.outputFiles)
+        }
+        let requested = Self.plan(tracks: tracks, allMetadata: true, preferences: prefs)
+        let both = MKVExtractRunner.resolvePlan(requested) { $0.lastPathComponent.hasSuffix("_timestamps.txt") }
+        let index = try #require(both.arguments.firstIndex(of: "timestamps_v2"))
+        let specs = both.arguments.dropFirst(index + 1).prefix(while: { $0 != "cues" })
+        #expect(specs.filter { $0.hasPrefix("0:") }.count == 1)
+        #expect((both.streamWraps.first?.timestampsDestination == nil) == (behavior == .skip))
     }
 
     // MARK: Per-file subfolder

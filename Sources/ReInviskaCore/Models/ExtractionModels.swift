@@ -69,7 +69,7 @@ public enum ExtractionFileOutcome: Equatable, Sendable {
     case cancelled
 }
 
-/// Structured Wave 2B post-processing telemetry for one extracted file or an entire batch.
+/// Structured post-processing telemetry for one extracted file or an entire batch.
 public struct ExtractionPostProcessingSummary: Equatable, Sendable {
     public var missingFonts: [String]
     public var deduplicatedFontsCount: Int
@@ -94,8 +94,8 @@ public struct ExtractionPostProcessingSummary: Equatable, Sendable {
     }
 }
 
-/// Per-file extraction result pairing `ExtractionFileOutcome` with structured Wave 2B metadata
-/// (missing ASS fonts, deduplicated fonts, and converted chapter/subtitle outputs).
+/// Per-file extraction result pairing `ExtractionFileOutcome` with post-processing metadata
+/// (missing ASS fonts, deduplicated fonts, and converted chapters, subtitles and wrapped streams).
 public struct ExtractionFileResult: Equatable, Sendable {
     public let outcome: ExtractionFileOutcome
     public let missingFonts: [String]

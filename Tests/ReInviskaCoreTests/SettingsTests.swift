@@ -18,6 +18,31 @@ struct SettingsTests {
         #expect(reloaded.preferences.accentColor == .system)
     }
 
+    @Test func playableContainerPreference() throws {
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        var prefs = ExtractionPreferences.load(from: scratch.defaults)
+        #expect(!prefs.wrapRawStreamsInPlayableContainer)
+        let legacy = try JSONDecoder().decode(ExtractionPreferences.self, from: Data("{}".utf8))
+        #expect(!legacy.wrapRawStreamsInPlayableContainer)
+        prefs.filenameStyle = .mediaServer
+        #expect(previewPaths(prefs).last?.hasSuffix(".aac") == true)
+        prefs.wrapRawStreamsInPlayableContainer = true
+        prefs.persist(to: scratch.defaults)
+        #expect(ExtractionPreferences.load(from: scratch.defaults).wrapRawStreamsInPlayableContainer)
+        let decoded = try JSONDecoder().decode(ExtractionPreferences.self, from: JSONEncoder().encode(prefs))
+        #expect(decoded.wrapRawStreamsInPlayableContainer)
+        #expect(previewPaths(decoded).last?.hasSuffix(".m4a") == true)
+        let video = MKVTrack(id: 0, type: .video, typeIndex: 1, codec: "HEVC", codecID: "V_MPEGH/ISO/HEVC")
+        #expect(FilenameFormatter.previewTrackFilename(preferences: decoded, track: video).hasSuffix(".mp4"))
+        prefs.filenameStyle = .customTemplate
+        prefs.customFilenameTemplate = "{ext}.{base}"
+        #expect(FilenameFormatter.previewTrackFilename(preferences: prefs, track: video) == "mp4.Episode_01.mp4")
+        prefs.wrapRawStreamsInPlayableContainer = false
+        prefs.persist(to: scratch.defaults)
+        #expect(!ExtractionPreferences.load(from: scratch.defaults).wrapRawStreamsInPlayableContainer)
+    }
+
     @Test("Choosing an export format after OGM produces the selected output", arguments: ChapterExportFormat.allCases)
     func chapterOutput(_ format: ChapterExportFormat) {
         var preferences = ExtractionPreferences(chapterFormat: .ogmSimple)

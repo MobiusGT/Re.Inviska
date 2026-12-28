@@ -12,6 +12,11 @@ struct ExtractionSettingsSections: View {
             }
             Toggle("Create a subfolder for each source file", isOn: $preferences.createSubfolderPerFile)
                 .controlSize(.mini)
+            Toggle(isOn: $preferences.wrapRawStreamsInPlayableContainer) {
+                Text("Wrap raw streams in playable containers (.m4a / .mp4)")
+                Text("AAC/ALAC → .m4a and H.264/HEVC → .mp4 without re-encoding. Other codecs stay unchanged.")
+            }
+            .controlSize(.mini)
         }
 
         Section {

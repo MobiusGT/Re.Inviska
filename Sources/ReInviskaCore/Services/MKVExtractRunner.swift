@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -55,12 +56,22 @@ public struct PlannedDeduplicatedFont: Equatable, Sendable {
     }
 }
 
+struct PlannedStreamWrap: Equatable, Sendable {
+    let track: MKVTrack
+    let rawURL: URL
+    let containerURL: URL
+    let destinationURL: URL
+    let timestampsURL: URL?
+    var timestampsDestination: URL?
+}
+
 public struct ResolvedExtractionCommand: Equatable, Sendable {
     public let arguments: [String]
     public let outputFiles: [URL]
     public let companionOutputFiles: [URL]
     public let skippedFiles: [URL]
     public let requiresFontsSubfolder: Bool
+    fileprivate(set) var streamWraps: [PlannedStreamWrap] = []
     public let subtitleConversions: [PlannedSubtitleConversion]
     public let chapterConversion: PlannedChapterConversion?
     public let deduplicatedFonts: [PlannedDeduplicatedFont]
@@ -69,7 +80,7 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
     /// Number of output units that collided with an existing file on disk or a prior reserved batch path.
     public let collisionCount: Int
 
-    /// Every file path `mkvextract` will write or touch, including implicit companion files (e.g., VobSub `.idx`).
+    /// All final destinations, including implicit companion files (e.g., VobSub `.idx`).
     public var allOutputFiles: [URL] {
         outputFiles + companionOutputFiles
     }
@@ -79,7 +90,7 @@ public struct ResolvedExtractionCommand: Equatable, Sendable {
     }
 
     public var needsStaging: Bool {
-        !subtitleConversions.isEmpty || chapterConversion != nil || !deduplicatedFonts.isEmpty
+        !streamWraps.isEmpty || !subtitleConversions.isEmpty || chapterConversion != nil || !deduplicatedFonts.isEmpty
     }
 
     /// Unique parent directories of `allOutputFiles`, parents before children, which `extract`
@@ -249,6 +260,9 @@ public struct MKVExtractRunner: Sendable {
         var skippedFiles: [URL] = []
         var collisionCount = 0
         var needsFontsFolder = false
+        // Keep the staging directory on the output volume for atomic renames, even on external drives.
+        var streamWraps: [PlannedStreamWrap] = []
+        lazy var streamStage = rootOutDir.appendingPathComponent(".reinviska-stage-\(UUID())", isDirectory: true)
         var subtitleConversions: [PlannedSubtitleConversion] = []
         var chapterConversion: PlannedChapterConversion?
         var deduplicatedFonts: [PlannedDeduplicatedFont] = []
@@ -371,7 +385,10 @@ public struct MKVExtractRunner: Sendable {
                     for: track,
                     conversionFormat: plan.preferences.subtitleConversionFormat
                 )
-                let effectiveExt = convertedExt ?? mapping.fileExtension
+                let wrappedExt = StreamContainerWrapper.targetExtension(
+                    forCodecID: track.codecID, enabled: plan.preferences.wrapRawStreamsInPlayableContainer
+                )
+                let effectiveExt = wrappedExt ?? convertedExt ?? mapping.fileExtension
                 let targetURL = FilenameFormatter.containedOutputURL(
                     in: outDir,
                     fileName: filename,
@@ -384,6 +401,18 @@ public struct MKVExtractRunner: Sendable {
                 ) {
                     outputFiles.append(resolved.primary)
                     companionOutputFiles.append(contentsOf: resolved.companions)
+                    if let wrappedExt {
+                        let stem = "stream_\(track.id)_\(streamWraps.count)"
+                        let raw = streamStage.appendingPathComponent("\(stem).\(mapping.fileExtension)")
+                        streamWraps.append(PlannedStreamWrap(
+                            track: track, rawURL: raw,
+                            containerURL: streamStage.appendingPathComponent("\(stem).\(wrappedExt)"),
+                            destinationURL: resolved.primary,
+                            timestampsURL: wrappedExt == "mp4" ? streamStage.appendingPathComponent("\(stem).timestamps.txt") : nil
+                        ))
+                        trackSpecs.append("\(track.id):\(raw.path)")
+                        continue
+                    }
                     // In mkvextract `tracks` mode, `--raw` applies only to the immediately following
                     // `TID:dest` spec, so emit it per unknown-fallback track without affecting known tracks.
                     if mapping.requiresRawMode {
@@ -421,8 +450,11 @@ public struct MKVExtractRunner: Sendable {
             }
         }
 
-        if plan.extractTimecodes && !validTracks.isEmpty {
-            var timecodeSpecs: [String] = []
+        // A video needs exactly one private timestamp file even when the public copy is skipped.
+        var timecodeSpecs: [String] = []
+        var timestampOutputs: [Int: URL] = [:]
+        let wrappedVideoIDs = Set(streamWraps.filter { $0.timestampsURL != nil }.map { $0.track.id })
+        if plan.extractTimecodes {
             for track in validTracks {
                 let filename = FilenameFormatter.timecodesFilename(baseName: baseName, trackID: track.id)
                 let targetURL = FilenameFormatter.containedOutputURL(
@@ -432,13 +464,23 @@ public struct MKVExtractRunner: Sendable {
                 )
                 if let resolved = resolveTarget(targetURL, expectedDirectory: outDir) {
                     outputFiles.append(resolved)
-                    timecodeSpecs.append("\(track.id):\(resolved.path)")
+                    if wrappedVideoIDs.contains(track.id) {
+                        timestampOutputs[track.id] = resolved
+                    } else {
+                        timecodeSpecs.append("\(track.id):\(resolved.path)")
+                    }
                 }
             }
-            if !timecodeSpecs.isEmpty {
-                args.append("timestamps_v2")
-                args.append(contentsOf: timecodeSpecs)
-            }
+        }
+        for index in streamWraps.indices {
+            guard let timestamps = streamWraps[index].timestampsURL else { continue }
+            let id = streamWraps[index].track.id
+            streamWraps[index].timestampsDestination = timestampOutputs[id]
+            timecodeSpecs.append("\(id):\(timestamps.path)")
+        }
+        if !timecodeSpecs.isEmpty {
+            args.append("timestamps_v2")
+            args.append(contentsOf: timecodeSpecs)
         }
 
         if plan.extractCues && !validTracks.isEmpty {
@@ -587,7 +629,7 @@ public struct MKVExtractRunner: Sendable {
             args.removeAll()
         }
 
-        return ResolvedExtractionCommand(
+        var command = ResolvedExtractionCommand(
             arguments: args,
             outputFiles: outputFiles,
             companionOutputFiles: companionOutputFiles,
@@ -600,6 +642,8 @@ public struct MKVExtractRunner: Sendable {
             extractedFontAttachments: extractedFontAttachments,
             collisionCount: collisionCount
         )
+        command.streamWraps = streamWraps
+        return command
     }
 
     /// Computes implicit companion output URLs (e.g., `X.idx` for `X.sub`) in the same directory as `primaryURL`.
@@ -850,8 +894,7 @@ public struct MKVExtractRunner: Sendable {
             try Self.verifySafeOutputFile(at: file)
         }
 
-        // Stage files requiring post-processing (chapter/subtitle conversion or SHA-256 font deduplication)
-        // in a private temporary directory so unconverted raw files never land in the output directory.
+        // Only the private directory receives raw inputs for post-processing.
         var executionArguments = resolved.arguments
         var stagingDirectory: URL?
         var stagedSubtitles: [(conversion: PlannedSubtitleConversion, stagedURL: URL)] = []
@@ -859,11 +902,12 @@ public struct MKVExtractRunner: Sendable {
         var stagedFonts: [(planned: PlannedDeduplicatedFont, stagedURL: URL)] = []
 
         if resolved.needsStaging {
-            let stageDir = FileManager.default.temporaryDirectory
+            let streamStage = resolved.streamWraps.first?.rawURL.deletingLastPathComponent()
+            let stageDir = streamStage ?? FileManager.default.temporaryDirectory
                 .appendingPathComponent("reinviska-stage-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(
                 at: stageDir,
-                withIntermediateDirectories: true,
+                withIntermediateDirectories: streamStage == nil,
                 attributes: [.posixPermissions: 0o700]
             )
             stagingDirectory = stageDir
@@ -941,6 +985,36 @@ public struct MKVExtractRunner: Sendable {
         var convertedOutputsCount = 0
         var effectiveFontURLs: [URL] = []
         var inspectedFontAttachmentIDs: Set<Int> = []
+
+        for wrap in resolved.streamWraps {
+            do {
+                try Task.checkCancellation()
+                try Self.verifySafeOutputFile(at: wrap.rawURL)
+                if let timestamps = wrap.timestampsURL {
+                    try Self.verifySafeOutputFile(at: timestamps)
+                }
+                try await StreamContainerWrapper.wrap(
+                    source: wrap.rawURL, timestamps: wrap.timestampsURL,
+                    defaultDuration: wrap.track.defaultDuration, output: wrap.containerURL
+                )
+                try Self.publish(wrap.containerURL, to: wrap.destinationURL, within: normalizedOutDir,
+                                 behavior: plan.preferences.existingFileBehavior)
+                convertedOutputsCount += 1
+                onMessage(.info("Wrapped track \(wrap.track.id) without re-encoding: \(wrap.destinationURL.lastPathComponent)"))
+                if let timestamps = wrap.timestampsURL, let destination = wrap.timestampsDestination {
+                    try Self.publish(timestamps, to: destination, within: normalizedOutDir,
+                                     behavior: plan.preferences.existingFileBehavior)
+                }
+            } catch is CancellationError {
+                return ExtractionFileResult(outcome: .cancelled, convertedOutputsCount: convertedOutputsCount)
+            } catch let securityError as MKVExtractRunnerError {
+                throw securityError
+            } catch {
+                let message = "Wrapping track \(wrap.track.id) failed: \(error.localizedDescription)"
+                errors.append(message)
+                onMessage(.error(message))
+            }
+        }
 
         // 1. Convert staged Matroska XML chapters into the requested ChapterExportFormat.
         if let (chap, stagedURL) = stagedChapter, fm.fileExists(atPath: stagedURL.path) {
@@ -1068,6 +1142,20 @@ public struct MKVExtractRunner: Sendable {
             deduplicatedFontsCount: deduplicatedFontsCount,
             convertedOutputsCount: convertedOutputsCount
         )
+    }
+
+    private static func publish(
+        _ staged: URL, to destination: URL, within root: URL, behavior: ExistingFileBehavior
+    ) throws {
+        try createContainedDirectory(destination.deletingLastPathComponent(), within: root)
+        try verifySafeOutputFile(at: staged)
+        try verifySafeOutputFile(at: destination)
+        try Task.checkCancellation()
+        // Do not clobber a file that appeared after Skip / Auto-rename reserved the name.
+        let flags = behavior == .overwrite ? 0 : UInt32(RENAME_EXCL)
+        guard renamex_np(staged.path, destination.path, flags) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     private static func verifySafeOutputFile(at url: URL) throws {

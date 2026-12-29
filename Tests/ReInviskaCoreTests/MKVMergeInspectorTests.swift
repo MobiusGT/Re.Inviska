@@ -2,7 +2,7 @@ import Foundation
 import ReInviskaCore
 import Testing
 
-@Suite("MKVMergeInspector")
+@Suite("MKVMergeInspector", .timeLimit(.minutes(1)))
 struct MKVMergeInspectorTests {
     @Test("Decodes full mkvmerge -J JSON with tracks, flags, chapters, tags, and attachments")
     func decodesFullJSON() throws {

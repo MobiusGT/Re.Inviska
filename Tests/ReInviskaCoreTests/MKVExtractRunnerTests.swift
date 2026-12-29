@@ -3,7 +3,7 @@ import os
 @testable import ReInviskaCore
 import Testing
 
-@Suite("MKVExtractRunner", .serialized)
+@Suite("MKVExtractRunner", .serialized, .timeLimit(.minutes(1)))
 struct MKVExtractRunnerTests {
     @Test("Builds single multi-mode mkvextract CLI arguments cleanly")
     func multiModeArgumentAssembly() {

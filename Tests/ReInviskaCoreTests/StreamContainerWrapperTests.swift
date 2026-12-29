@@ -4,6 +4,7 @@ import Foundation
 @testable import ReInviskaCore
 import Testing
 
+@Suite(.timeLimit(.minutes(1)))
 struct StreamContainerWrapperTests {
     typealias Wrapper = StreamContainerWrapper
 
@@ -109,13 +110,39 @@ struct StreamContainerWrapperTests {
         file.close()
     }
 
+    /// Reads a whole track on a private thread. `AVAssetReaderOutput.Provider.next()` would block a cooperative one.
+    private static func read<Value: Sendable>(
+        _ url: URL, _ media: AVMediaType, settings: [String: any Sendable]? = nil,
+        _ transform: @escaping @Sendable (CMSampleBuffer) -> Value?
+    ) async throws -> [Value] {
+        let asset = AVURLAsset(url: url)
+        let track = try #require(try await asset.loadTracks(withMediaType: media).first)
+        return try await BlockingWork.run { monitor in
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            reader.add(output)
+            try reader.start()
+            var values: [Value] = []
+            while let sample = output.copyNextSampleBuffer() {
+                try monitor.checkCancellation()
+                if let value = transform(sample) { values.append(value) }
+            }
+            guard reader.status == .completed else { throw reader.error ?? CocoaError(.fileReadUnknown) }
+            return values
+        }
+    }
+
+    private static func decodedAudioFrames(_ url: URL) async throws -> Int {
+        try await read(url, .audio, settings: [AVFormatIDKey: kAudioFormatLinearPCM]) { $0.numSamples }.reduce(0, +)
+    }
+
     @Test(arguments: ["caf", "aac"])
     func playableAudio(_ ext: String) async throws {
         let dir = try workspace()
         defer { try? FileManager.default.removeItem(at: dir) }
         let source = dir.appendingPathComponent("raw.\(ext)")
         let output = dir.appendingPathComponent("audio.m4a")
-        if ext == "caf" { try Self.makeALAC(source) }
+        if ext == "caf" { try await BlockingWork.run { _ in try Self.makeALAC(source) } }
         else { try (Self.aac + Self.aac + Self.aac).write(to: source) }
         try await Wrapper.wrap(source: source, output: output)
         let asset = AVURLAsset(url: output)
@@ -125,14 +152,25 @@ struct StreamContainerWrapperTests {
         #expect(formats.first?.mediaSubType.rawValue == (ext == "caf" ? kAudioFormatAppleLossless : kAudioFormatMPEG4AAC))
         let duration = try await asset.load(.duration)
         #expect(duration.seconds > 0)
-        let reader = try AVAssetReader(asset: asset)
-        let decoded = reader.outputProvider(for: AVAssetReaderTrackOutput(
-            track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM]
-        ))
-        try reader.start()
-        var samples = 0
-        while let sample = try await decoded.next() { samples += sample.sampleProperties.count }
-        #expect(samples == (ext == "caf" ? 8192 : 3072))
+        #expect(try await Self.decodedAudioFrames(output) == (ext == "caf" ? 8192 : 3072))
+    }
+
+    /// One blocking reader per core used to freeze the process, which hung the 3-core CI runner.
+    @Test func moreWrapsThanCoresFinish() async throws {
+        let dir = try workspace()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("raw.caf")
+        try await BlockingWork.run { _ in try Self.makeALAC(source) }
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for index in 0..<ProcessInfo.processInfo.activeProcessorCount + 2 {
+                group.addTask {
+                    let output = dir.appendingPathComponent("\(index).m4a")
+                    try await Wrapper.wrap(source: source, output: output)
+                    return try await Self.decodedAudioFrames(output)
+                }
+            }
+            for try await frames in group { #expect(frames == 8192) }
+        }
     }
 
     @Test func cancellationLeavesNoOutput() async throws {
@@ -205,32 +243,63 @@ struct StreamContainerWrapperTests {
     }
 
     static func checkVideo(_ url: URL) async throws {
-        let asset = AVURLAsset(url: url)
-        let tracks = try await asset.loadTracks(withMediaType: .video)
-        let track = try #require(tracks.first)
-        let reader = try AVAssetReader(asset: asset)
-        let provider = reader.outputProvider(for: AVAssetReaderTrackOutput(track: track, outputSettings: nil))
-        try reader.start()
-        var pts: [Int] = []
-        while let buffer = try await provider.next() {
-            if case .dataBuffer = buffer.content {
-                pts.append(Int((buffer.presentationTimeStamp.seconds * 1000).rounded()))
-            }
+        let pts = try await read(url, .video) { sample in
+            sample.dataBuffer.map { _ in Int((sample.presentationTimeStamp.seconds * 1000).rounded()) }
         }
         #expect(pts.map { $0 - (pts.first ?? 0) } == [0, 160, 80, 40, 120, 320, 240, 200, 280])
-        let duration = try await asset.load(.duration)
+        let duration = try await AVURLAsset(url: url).load(.duration)
         #expect(abs(duration.seconds - 0.36) < 0.0001)
-        let decoder = try AVAssetReader(asset: asset)
-        let frames = decoder.outputProvider(for: AVAssetReaderTrackOutput(
-            track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        ))
-        try decoder.start()
-        var displayed: [Int] = []
-        while let frame = try await frames.next() {
-            if case .pixelBuffer = frame.content {
-                displayed.append(Int((frame.presentationTimeStamp.seconds * 1000).rounded()))
-            }
+        let bgra = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        let displayed = try await read(url, .video, settings: bgra) { frame in
+            frame.imageBuffer.map { _ in Int((frame.presentationTimeStamp.seconds * 1000).rounded()) }
         }
         #expect(displayed == Array(stride(from: 0, to: 360, by: 40)))
+    }
+}
+
+@Suite(.timeLimit(.minutes(1)))
+struct BlockingWorkTests {
+    @Test func blockedCallsLeaveTheCooperativePoolFree() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let count = ProcessInfo.processInfo.activeProcessorCount + 2
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<count {
+                group.addTask { try await BlockingWork.run { _ in gate.wait() } }
+            }
+            // Needs a cooperative thread while every call above is blocked.
+            group.addTask { for _ in 0..<count { gate.signal() } }
+            try await group.waitForAll()
+        }
+    }
+
+    @Test func cancellationReturnsFromAStuckCall() async {
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let (started, signal) = AsyncStream.makeStream(of: Void.self)
+        let work = Task {
+            try await BlockingWork.run(cancellationGrace: 0.01) { _ in
+                signal.finish()
+                gate.wait()
+            }
+        }
+        for await _ in started {}
+        work.cancel()
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
+
+    @Test func stalledCallFails() async {
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        await #expect(throws: BlockingWork.Failure.stalled) {
+            try await BlockingWork.run(stallTimeout: 0.01) { _ in gate.wait() }
+        }
+    }
+
+    @Test func progressPostponesTheStallDeadline() {
+        let monitor = BlockingWork.Monitor()
+        let first = monitor.stallDeadline(after: 60)
+        usleep(1000)
+        monitor.madeProgress()
+        #expect(monitor.stallDeadline(after: 60) > first)
     }
 }

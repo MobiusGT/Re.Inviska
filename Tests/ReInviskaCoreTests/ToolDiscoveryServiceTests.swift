@@ -2,7 +2,7 @@ import Foundation
 import ReInviskaCore
 import Testing
 
-@Suite("ToolDiscoveryService")
+@Suite("ToolDiscoveryService", .timeLimit(.minutes(1)))
 struct ToolDiscoveryServiceTests {
     @Test("Follows exact 5-tier priority order and picks newest Applications bundle")
     func discoveryPriorityOrder() async throws {

@@ -37,8 +37,7 @@ public enum StreamContainerWrapper: Sendable {
             case "aac":
                 try await wrapAAC(source, output: output)
             case "h264", "h265":
-                let times = try timestamps.map { try parseTimestamps(String(contentsOf: $0, encoding: .utf8)) } ?? []
-                try await wrapVideo(source, times: times, defaultDuration: defaultDuration, output: output)
+                try await wrapVideo(source, timestamps: timestamps, defaultDuration: defaultDuration, output: output)
             default:
                 throw Failure.invalid("raw stream type")
             }
@@ -50,12 +49,30 @@ public enum StreamContainerWrapper: Sendable {
         }
     }
 
-    private typealias Receiver = AVAssetWriterInput.SampleBufferReceiver
+    /// Hands samples to the writer from a `BlockingWork` thread, waiting there while the writer is busy.
+    /// The async `SampleBufferReceiver.append` never resumes if the writer stops asking for data.
+    private struct Sink {
+        let writer: AVAssetWriter
+        let receiver: AVAssetWriterInput.SampleBufferReceiver
+        let monitor: BlockingWork.Monitor
 
+        func append(_ sample: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>) throws {
+            try monitor.checkCancellation()
+            // The worker is one long GCD block, so its own pool would keep the whole stream in memory.
+            while try !autoreleasepool(invoking: { try receiver.appendImmediately(sample) }) {
+                guard writer.status == .writing else { throw writer.error ?? Failure.writerFailed }
+                try monitor.checkCancellation()
+                usleep(1000)
+            }
+            monitor.madeProgress()
+        }
+    }
+
+    /// Blocks its thread until the container is complete, so call it only from `BlockingWork.run`.
     private static func write(
-        _ url: URL, media: AVMediaType, format: CMFormatDescription,
-        appendSamples: (Receiver) async throws -> Void
-    ) async throws {
+        _ url: URL, media: AVMediaType, format: CMFormatDescription, monitor: BlockingWork.Monitor,
+        appendSamples: (Sink) throws -> Void
+    ) throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: media == .video ? .mp4 : .m4a)
         let input = AVAssetWriterInput(mediaType: media, outputSettings: nil, sourceFormatHint: format)
         // Avoid rounding the edit list to the default 600 ticks/second, which can trim audio.
@@ -72,21 +89,28 @@ public enum StreamContainerWrapper: Sendable {
         try writer.start()
         writer.startSession(atSourceTime: .zero)
         do {
-            try await appendSamples(receiver)
-            try Task.checkCancellation()
+            try appendSamples(Sink(writer: writer, receiver: receiver, monitor: monitor))
+            try monitor.checkCancellation()
             receiver.finish()
-            await writer.finishWriting()
+            let finished = DispatchSemaphore(value: 0)
+            writer.finishWriting { finished.signal() }
+            while finished.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+                try monitor.checkCancellation()
+            }
             guard writer.status == .completed else { throw writer.error ?? Failure.writerFailed }
-            try Task.checkCancellation()
-            // Passthrough can finish even when the sample description is unusable on playback.
-            let asset = AVURLAsset(url: url)
-            guard let track = try await asset.loadTracks(withMediaType: media).first,
-                  try await track.load(.formatDescriptions).first?.mediaSubType == format.mediaSubType,
-                  try await asset.load(.duration).seconds > 0 else { throw Failure.writerFailed }
         } catch {
             if writer.status == .writing { writer.cancelWriting() }
             throw error
         }
+    }
+
+    /// Passthrough can finish even when the sample description is unusable on playback.
+    private static func verify(_ url: URL, media: AVMediaType, subtype: CMFormatDescription.MediaSubType) async throws {
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: media).first,
+              try await track.load(.formatDescriptions).first?.mediaSubType == subtype,
+              try await asset.load(.duration).seconds > 0 else { throw Failure.writerFailed }
     }
 
     private static func wrapALAC(_ source: URL, output: URL) async throws {
@@ -96,21 +120,26 @@ public enum StreamContainerWrapper: Sendable {
               format.mediaSubType.rawValue == kAudioFormatAppleLossless else {
             throw Failure.invalid("ALAC audio in CAF")
         }
-        let reader = try AVAssetReader(asset: asset)
-        let trackOutput = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-        guard reader.canAdd(trackOutput) else { throw Failure.invalid("CAF track") }
-        let provider = reader.outputProvider(for: trackOutput)
-        try reader.start()
-        defer { if reader.status == .reading { reader.cancelReading() } }
-        try await write(output, media: .audio, format: format) { receiver in
-            var hasAudio = false
-            while let buffer = try await provider.next() {
-                try Task.checkCancellation()
-                try await receiver.append(buffer)
-                if case .dataBuffer = buffer.content { hasAudio = true }
+        try await BlockingWork.run { monitor in
+            let reader = try AVAssetReader(asset: asset)
+            let packets = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            guard reader.canAdd(packets) else { throw Failure.invalid("CAF track") }
+            reader.add(packets)
+            try reader.start()
+            defer { if reader.status == .reading { reader.cancelReading() } }
+            try write(output, media: .audio, format: format, monitor: monitor) { sink in
+                var hasAudio = false
+                while let next = autoreleasepool(invoking: { packets.copyNextSampleBuffer() }) {
+                    // The reader copies its data out and keeps no reference to the buffer.
+                    nonisolated(unsafe) let buffer = next
+                    let sample = CMReadySampleBuffer(unsafeBuffer: buffer)
+                    try sink.append(sample)
+                    if case .dataBuffer = sample.content { hasAudio = true }
+                }
+                guard reader.status == .completed, hasAudio else { throw reader.error ?? Failure.invalid("ALAC packets") }
             }
-            guard reader.status == .completed, hasAudio else { throw reader.error ?? Failure.invalid("ALAC packets") }
         }
+        try await verify(output, media: .audio, subtype: format.mediaSubType)
     }
 
     // MARK: - AAC
@@ -163,41 +192,43 @@ public enum StreamContainerWrapper: Sendable {
     }
 
     private static func wrapAAC(_ source: URL, output: URL) async throws {
-        let file = try FileHandle(forReadingFrom: source)
-        defer { try? file.close() }
-        var pending = try file.read(upToCount: 65536) ?? Data()
-        let first = try ADTSHeader(pending)
-        let format = try first.formatDescription()
-        try await write(output, media: .audio, format: format) { receiver in
-            var position: Int64 = 0
-            var eof = false
-            while true {
-                try Task.checkCancellation()
-                if !eof && pending.count < 8192 {
-                    if let chunk = try file.read(upToCount: 65536) {
-                        pending = Data(pending) + chunk
-                    } else {
-                        eof = true
+        try await BlockingWork.run { monitor in
+            let file = try FileHandle(forReadingFrom: source)
+            defer { try? file.close() }
+            var pending = try file.read(upToCount: 65536) ?? Data()
+            let first = try ADTSHeader(pending)
+            let format = try first.formatDescription()
+            try write(output, media: .audio, format: format, monitor: monitor) { sink in
+                var position: Int64 = 0
+                var eof = false
+                while true {
+                    if !eof && pending.count < 8192 {
+                        if let chunk = try autoreleasepool(invoking: { try file.read(upToCount: 65536) }) {
+                            pending = Data(pending) + chunk
+                        } else {
+                            eof = true
+                        }
                     }
+                    if pending.isEmpty { break }
+                    let header = try ADTSHeader(pending)
+                    guard header.audioSpecificConfig == first.audioSpecificConfig, pending.count >= header.frameLength else {
+                        throw Failure.invalid("truncated AAC frame or changing configuration")
+                    }
+                    let payload = pending.prefix(header.frameLength).dropFirst(header.headerLength)
+                    let packet = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0,
+                                                             mDataByteSize: UInt32(payload.count))
+                    let sample = CMReadySampleBuffer(
+                        compressedAudioDataBuffer: CMReadOnlyDataBlockBuffer(Data(payload)),
+                        formatDescription: format, presentationTimeStamp: CMTime(value: position, timescale: first.sampleRate),
+                        packetDescriptions: [packet]
+                    )
+                    try sink.append(.init(sample))
+                    position += 1024
+                    pending.removeFirst(header.frameLength)
                 }
-                if pending.isEmpty { break }
-                let header = try ADTSHeader(pending)
-                guard header.audioSpecificConfig == first.audioSpecificConfig, pending.count >= header.frameLength else {
-                    throw Failure.invalid("truncated AAC frame or changing configuration")
-                }
-                let payload = pending.prefix(header.frameLength).dropFirst(header.headerLength)
-                let packet = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0,
-                                                         mDataByteSize: UInt32(payload.count))
-                let sample = CMReadySampleBuffer(
-                    compressedAudioDataBuffer: CMReadOnlyDataBlockBuffer(Data(payload)),
-                    formatDescription: format, presentationTimeStamp: CMTime(value: position, timescale: first.sampleRate),
-                    packetDescriptions: [packet]
-                )
-                try await receiver.append(.init(sample))
-                position += 1024
-                pending.removeFirst(header.frameLength)
             }
         }
+        try await verify(output, media: .audio, subtype: .init(rawValue: kAudioFormatMPEG4AAC))
     }
 
     // MARK: - Video timing
@@ -214,7 +245,6 @@ public enum StreamContainerWrapper: Sendable {
         while let line = lines.next() {
             let value = line.trimmingCharacters(in: .whitespaces)
             if value.isEmpty || value.first == "#" { continue }
-            if times.count.isMultiple(of: 4096) { try Task.checkCancellation() }
             guard let ms = Double(value), ms.isFinite, abs(ms) < 1e12 else { throw Failure.invalid("video timestamp") }
             times.append(CMTime(value: Int64((ms * 1000).rounded()), timescale: timeScale))
         }
@@ -261,7 +291,6 @@ extension StreamContainerWrapper {
             var search = max(pending.startIndex, pending.endIndex - 2)
             pending.append(chunk)
             while let delimiter = pending.range(of: Self.startCode, in: search..<pending.endIndex) {
-                try Task.checkCancellation()
                 let nal = pending[..<delimiter.lowerBound]
                 if started {
                     try append(nal, to: &units)
@@ -369,42 +398,47 @@ extension StreamContainerWrapper {
         }
     }
 
-    private static func wrapVideo(_ source: URL, times: [CMTime], defaultDuration: Int64?, output: URL) async throws {
-        let file = try FileHandle(forReadingFrom: source)
-        defer { try? file.close() }
-        var parser = AnnexB(hevc: source.pathExtension == "h265")
-        var eof = false
-        func readUnits() throws -> [AccessUnit] {
-            try Task.checkCancellation()
-            let chunk = try file.read(upToCount: 1 << 20) ?? Data()
-            eof = chunk.isEmpty
-            return try parser.consume(chunk, final: eof)
-        }
-        var units: [AccessUnit] = []
-        while units.isEmpty && !eof { units = try readUnits() }
-        guard !units.isEmpty else { throw Failure.invalid("video without slices") }
-        let format = try parser.formatDescription()
-        let timeline = Timeline(times: times, defaultDuration: defaultDuration)
-        var queue = try PictureQueue(hevc: parser.hevc, sets: parser.parameterSets, reorder: timeline.needsPictureOrder)
-        try await write(output, media: .video, format: format) { receiver in
-            var index = 0
-            while true {
-                for (unit, position) in try queue.process(units, final: eof) {
-                    try Task.checkCancellation()
-                    var attributes = CMSampleBuffer.SampleAttachments()
-                    attributes.isNotSync = !unit.isSync
-                    let sample = CMReadySampleBuffer(
-                        dataBuffer: CMReadOnlyDataBlockBuffer(unit.bytes), formatDescription: format,
-                        sampleProperties: [.init(size: unit.bytes.count, timing: timeline.timing(at: index, displayIndex: position),
-                                                 attachments: attributes)]
-                    )
-                    try await receiver.append(.init(sample))
-                    index += 1
-                }
-                if eof { break }
-                units = try readUnits()
+    private static func wrapVideo(_ source: URL, timestamps: URL?, defaultDuration: Int64?, output: URL) async throws {
+        let subtype = try await BlockingWork.run { monitor in
+            let times = try timestamps.map { try parseTimestamps(String(contentsOf: $0, encoding: .utf8)) } ?? []
+            let file = try FileHandle(forReadingFrom: source)
+            defer { try? file.close() }
+            var parser = AnnexB(hevc: source.pathExtension == "h265")
+            var eof = false
+            func readUnits() throws -> [AccessUnit] {
+                try monitor.checkCancellation()
+                let chunk = try autoreleasepool { try file.read(upToCount: 1 << 20) } ?? Data()
+                eof = chunk.isEmpty
+                monitor.madeProgress()
+                return try parser.consume(chunk, final: eof)
             }
+            var units: [AccessUnit] = []
+            while units.isEmpty && !eof { units = try readUnits() }
+            guard !units.isEmpty else { throw Failure.invalid("video without slices") }
+            let format = try parser.formatDescription()
+            let timeline = Timeline(times: times, defaultDuration: defaultDuration)
+            var queue = try PictureQueue(hevc: parser.hevc, sets: parser.parameterSets, reorder: timeline.needsPictureOrder)
+            try write(output, media: .video, format: format, monitor: monitor) { sink in
+                var index = 0
+                while true {
+                    for (unit, position) in try queue.process(units, final: eof) {
+                        var attributes = CMSampleBuffer.SampleAttachments()
+                        attributes.isNotSync = !unit.isSync
+                        let sample = CMReadySampleBuffer(
+                            dataBuffer: CMReadOnlyDataBlockBuffer(unit.bytes), formatDescription: format,
+                            sampleProperties: [.init(size: unit.bytes.count, timing: timeline.timing(at: index, displayIndex: position),
+                                                     attachments: attributes)]
+                        )
+                        try sink.append(.init(sample))
+                        index += 1
+                    }
+                    if eof { break }
+                    units = try readUnits()
+                }
+            }
+            return format.mediaSubType
         }
+        try await verify(output, media: .video, subtype: subtype)
     }
 }
 

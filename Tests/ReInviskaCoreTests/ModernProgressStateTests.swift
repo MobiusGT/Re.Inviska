@@ -79,7 +79,7 @@ private final class ControllableSleepHarness: Sendable {
     }
 }
 
-@Suite("ModernProgressState")
+@Suite("ModernProgressState", .timeLimit(.minutes(1)))
 @MainActor
 struct ModernProgressStateTests {
     private static func createTempWorkDir(prefix: String) throws -> URL {

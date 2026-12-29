@@ -3,7 +3,7 @@ import os
 @testable import ReInviskaCore
 import Testing
 
-@Suite("CompletionNotificationService")
+@Suite("CompletionNotificationService", .timeLimit(.minutes(1)))
 struct CompletionNotificationServiceTests {
     @Test("Opted-out preference never delivers notifications or requests permissions")
     func optedOutIsNoOp() async {

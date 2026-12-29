@@ -6,7 +6,7 @@ import SwiftUI
 import Testing
 import UniformTypeIdentifiers
 
-@Suite("AppViewModel")
+@Suite("AppViewModel", .timeLimit(.minutes(1)))
 @MainActor
 struct AppViewModelTests {
     @Test("Replacing the startup task keeps a queued Finder document for the next launch check")
@@ -2283,7 +2283,7 @@ extension AppViewModelTests {
 }
 
 @MainActor
-@Suite("Track header editing")
+@Suite("Track header editing", .timeLimit(.minutes(1)))
 struct TrackPropertyViewModelTests {
     private let tool = URL(fileURLWithPath: "/usr/bin/true")
 

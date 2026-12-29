@@ -79,7 +79,7 @@ struct RepeatedByteSequence: AsyncSequence {
 
 // MARK: - AppUpdateService
 
-@Suite("AppUpdateService")
+@Suite("AppUpdateService", .timeLimit(.minutes(1)))
 struct AppUpdateServiceTests {
     // MARK: JSON parsing
 

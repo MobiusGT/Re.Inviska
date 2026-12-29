@@ -28,7 +28,7 @@ jobs:
   release:
     name: Build & publish GitHub Release (macOS 26 arm64)
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -102,8 +102,13 @@ jobs:
           "$venv/bin/dmgbuild" --version
           echo "DMGBUILD_BIN=$venv/bin/dmgbuild" >>"$GITHUB_ENV"
 
+      - name: Build test targets
+        run: swift build --build-tests
+
+      # Suites that start processes, wrap media or gate tasks name a stuck test after one minute. This is the backstop.
       - name: Run Swift Testing suite
-        run: swift test
+        timeout-minutes: 10
+        run: swift test --skip-build
 
       - name: Build and package Re.Inviska-arm64.dmg
         run: VERSION="$RELEASE_VERSION" ./scripts/package-dmg.sh

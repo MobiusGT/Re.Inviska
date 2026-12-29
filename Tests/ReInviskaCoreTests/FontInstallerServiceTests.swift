@@ -3,7 +3,7 @@ import os
 import ReInviskaCore
 import Testing
 
-@Suite("FontInstallerService")
+@Suite("FontInstallerService", .timeLimit(.minutes(1)))
 struct FontInstallerServiceTests {
     private static func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory

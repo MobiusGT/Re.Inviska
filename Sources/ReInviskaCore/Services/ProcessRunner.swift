@@ -42,6 +42,8 @@ public enum ProcessRunner: Sendable {
     public static let defaultEOFDrainTimeout: TimeInterval = 1.5
 
     private static let activePIDs = OSAllocatedUnfairLock(initialState: Set<pid_t>())
+    /// A private queue keeps the SIGKILL and EOF-drain deadlines firing when GCD's global queues run out of threads.
+    private static let timerQueue = DispatchQueue(label: "com.mobiusgt.reinviska.process-timer", qos: .utility)
 
     /// Number of currently active child processes tracked by `ProcessRunner`.
     public static var activeProcessCount: Int {
@@ -93,7 +95,7 @@ public enum ProcessRunner: Sendable {
         Darwin.kill(pid, SIGTERM)
 
         let delay = max(0.05, gracePeriod)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+        timerQueue.asyncAfter(deadline: .now() + delay) {
             guard !isTerminated() else { return }
             Darwin.kill(pid, SIGKILL)
         }
@@ -237,7 +239,7 @@ public enum ProcessRunner: Sendable {
                     let stillAwaitingEOF = state.withLock { !$0.resumed && (!$0.stdoutClosed || !$0.stderrClosed) }
                     if stillAwaitingEOF {
                         let drainDelay = max(0.05, eofDrainTimeout)
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + drainDelay) {
+                        Self.timerQueue.asyncAfter(deadline: .now() + drainDelay) {
                             let shouldForceClose = state.withLock { s -> Bool in
                                 guard !s.resumed else { return false }
                                 s.stdoutClosed = true
@@ -434,7 +436,7 @@ public enum ProcessRunner: Sendable {
                     let stillAwaitingEOF = state.withLock { !$0.resumed && (!$0.stdoutClosed || !$0.stderrClosed) }
                     if stillAwaitingEOF {
                         let drainDelay = max(0.05, eofDrainTimeout)
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + drainDelay) {
+                        Self.timerQueue.asyncAfter(deadline: .now() + drainDelay) {
                             let shouldForceClose = state.withLock { s -> Bool in
                                 guard !s.resumed else { return false }
                                 s.stdoutClosed = true

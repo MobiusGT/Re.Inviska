@@ -3,7 +3,7 @@ import os
 @testable import ReInviskaCore
 import Testing
 
-@Suite("MKVPropEditRunner")
+@Suite("MKVPropEditRunner", .timeLimit(.minutes(1)))
 struct MKVPropEditRunnerTests {
     private let tool = URL(fileURLWithPath: "/usr/bin/true")
 

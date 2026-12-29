@@ -5,7 +5,7 @@ import os
 @testable import ReInviskaCore
 import Testing
 
-@Suite("MKVToolNixInstallerService")
+@Suite("MKVToolNixInstallerService", .timeLimit(.minutes(1)))
 struct MKVToolNixInstallerServiceTests {
     @Test("Parses plain release XML via XMLParser")
     func parsesPlainReleaseXML() throws {

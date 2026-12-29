@@ -473,11 +473,13 @@ public enum FilenameFormatter: Sendable {
             dotSafe = cleaned
         }
 
-        // A template may place {ext} inside its stem. A wrapped file still needs a playable suffix.
-        let container = StreamContainerWrapper.targetExtension(
-            forCodecID: track.codecID, enabled: preferences.wrapRawStreamsInPlayableContainer
-        )
-        let suffix = container.map { dotSafe.hasSuffix(".\($0)") ? "" : ".\($0)" } ?? ""
+        // A template may place {ext} inside its stem. A wrapped file still needs a playable suffix, and
+        // mkvextract replaces the last extension of paired outputs (VobSub), so those must end in `ext` too.
+        let needsExtensionSuffix = !CodecExtensionMapper.mapping(for: track).companionExtensions.isEmpty
+            || StreamContainerWrapper.targetExtension(
+                forCodecID: track.codecID, enabled: preferences.wrapRawStreamsInPlayableContainer
+            ) != nil
+        let suffix = needsExtensionSuffix && !dotSafe.hasSuffix(".\(ext)") ? ".\(ext)" : ""
         return containedOutputURL(
             in: templateContainmentDirectory,
             fileName: dotSafe + suffix,

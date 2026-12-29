@@ -342,7 +342,8 @@ public struct FontInstallerService: Sendable {
             let failures = await registerFonts(urlsToRegister)
             if !failures.isEmpty {
                 let normalizedFailures: [String: String] = Dictionary(
-                    uniqueKeysWithValues: failures.map { ($0.key.standardizedFileURL.path, $0.value) }
+                    failures.map { ($0.key.standardizedFileURL.path, $0.value) },
+                    uniquingKeysWith: { first, _ in first }
                 )
                 for pending in pendingRegistrations {
                     let key = pending.destinationURL.standardizedFileURL.path

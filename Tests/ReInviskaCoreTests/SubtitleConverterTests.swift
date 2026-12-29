@@ -179,4 +179,20 @@ struct SubtitleConverterTests {
             #expect(SubtitleConverter.targetExtension(for: track, conversionFormat: .webVTT) == nil)
         }
     }
+
+    @Test("Oversized timestamps drop only their own cue instead of overflowing", arguments: [
+        "9223372036854775807:00:00", "00:9223372036854775807:00", "00:00:9223372036854775807"
+    ])
+    func oversizedTimestamps(_ time: String) {
+        let srt = "1\n\(time),000 --> \(time),500\nBad\n\n2\n00:00:01,000 --> 00:00:02,000\nGood\n"
+        #expect(SubtitleConverter.parseSRT(srt).map(\.text) == ["Good"])
+
+        let ass = """
+        [Events]
+        Format: Start, End, Text
+        Dialogue: \(time).00,\(time).50,Bad
+        Dialogue: 0:00:01.00,0:00:02.00,Good
+        """
+        #expect(SubtitleConverter.parseASS(ass).map(\.text) == ["Good"])
+    }
 }

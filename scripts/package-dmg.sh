@@ -180,6 +180,42 @@ fi
 strings_path="${core_resources#"$RESOURCES/"}"/en.lproj/Localizable.strings
 [[ -s "$RESOURCES/$strings_path" ]] || die "missing compiled English localization"
 
+# SwiftPM does not produce App Intents metadata, and Shortcuts cannot see an app without it.
+echo "==> Extracting App Intents metadata..."
+INTENTS_SOURCE="$ROOT_DIR/Sources/ReInviskaCore/Intents/ReInviskaShortcuts.swift"
+INTENTS_DIR="$TMP_WORK/app-intents"
+INTENTS_ACTIONS="Metadata.appintents/extract.actionsdata"
+INTENTS_PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)" \
+    || die "Xcode is required to extract App Intents metadata"
+XCODE_BUILD="$(xcodebuild -version | awk '/^Build version/ {print $3}')"
+SWIFTC="$(xcrun --find swiftc)"
+TOOLCHAIN_DIR="${SWIFTC%/usr/bin/swiftc}"
+SDK_ROOT="$(xcrun --sdk macosx --show-sdk-path)"
+DEPLOYMENT_TARGET="$(plist_value LSMinimumSystemVersion "$INFO_PLIST_TEMPLATE")"
+TARGET_TRIPLE="arm64-apple-macos$DEPLOYMENT_TARGET"
+
+mkdir -p "$INTENTS_DIR"
+printf '%s\n' '["AppIntent","AppShortcutsProvider","AppEntity","AppEnum"]' >"$INTENTS_DIR/protocols.json"
+printf '%s\n' "$INTENTS_SOURCE" >"$INTENTS_DIR/sources.txt"
+printf '%s\n' "$INTENTS_DIR/intents.swiftconstvalues" >"$INTENTS_DIR/const-values.txt"
+other_sources=()
+while IFS= read -r -d '' source; do
+    other_sources+=("$source")
+done < <(find "$ROOT_DIR/Sources/ReInviskaCore" -name '*.swift' ! -path "$INTENTS_SOURCE" -print0)
+"$SWIFTC" -frontend -typecheck -primary-file "$INTENTS_SOURCE" "${other_sources[@]}" \
+    -module-name ReInviskaCore -swift-version 6 -target "$TARGET_TRIPLE" -sdk "$SDK_ROOT" \
+    -plugin-path "$TOOLCHAIN_DIR/usr/lib/swift/host/plugins" \
+    -const-gather-protocols-file "$INTENTS_DIR/protocols.json" \
+    -emit-const-values-path "$INTENTS_DIR/intents.swiftconstvalues"
+# Xcode 26 builds pass --compile-time-extraction and the binary. Later releases still accept both.
+"$INTENTS_PROCESSOR" --force --compile-time-extraction --binary-file "$BUILT_BINARY" \
+    --output "$RESOURCES" --module-name ReInviskaCore \
+    --toolchain-dir "$TOOLCHAIN_DIR" --sdk-root "$SDK_ROOT" --xcode-version "$XCODE_BUILD" \
+    --platform-family macOS --deployment-target "$DEPLOYMENT_TARGET" --target-triple "$TARGET_TRIPLE" \
+    --source-file-list "$INTENTS_DIR/sources.txt" --swift-const-vals-list "$INTENTS_DIR/const-values.txt"
+plist_value actions.ExtractWithPresetIntent.identifier "$RESOURCES/$INTENTS_ACTIONS" >/dev/null \
+    || die "App Intents metadata is missing ExtractWithPresetIntent"
+
 echo "==> Writing Info.plist from Info.plist.in..."
 cp "$INFO_PLIST_TEMPLATE" "$STAGED_INFO_PLIST"
 if [[ -n "$VERSION_OVERRIDE" ]]; then
@@ -250,6 +286,7 @@ VISIBLE_ENTRIES="$(cd "$VERIFY_MOUNT" && ls -1 | tr '\n' ' ')"
 mounted_resources="$VERIFY_MOUNT/$APP_NAME/Contents/Resources"
 [[ -d "$mounted_resources/$CORE_BUNDLE" && -s "$mounted_resources/$strings_path" ]] \
     || die "DMG is missing the SwiftPM bundle or its English localization"
+[[ -s "$mounted_resources/$INTENTS_ACTIONS" ]] || die "DMG is missing its App Intents metadata"
 codesign --verify --deep --strict "$VERIFY_MOUNT/$APP_NAME"
 [[ "$(plist_value CFBundleShortVersionString "$VERIFY_MOUNT/$APP_NAME/Contents/Info.plist")" == "$APP_VERSION" ]] \
     || die "DMG app version does not match $APP_VERSION"

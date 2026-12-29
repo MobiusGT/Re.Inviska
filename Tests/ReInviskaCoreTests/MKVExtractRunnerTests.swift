@@ -547,20 +547,26 @@ struct MKVExtractRunnerTests {
         #expect(captured.count == 2)
         #expect(captured[0].contains("[truncated]"))
         #expect(captured[1] == "ok")
+    }
 
-        // 6. terminateAllActiveProcesses cleans up active child processes
-        let sleeperTask = Task {
-            try await ProcessRunner.runAndCapture(
-                executableURL: URL(fileURLWithPath: "/bin/sleep"),
-                arguments: ["20"]
-            )
+    /// Runs in its own process: the call kills every tool this process started, including those of parallel suites.
+    @Test("terminateAllActiveProcesses cleans up active child processes")
+    func terminateAllActiveProcesses() async {
+        await #expect(processExitsWith: .success) {
+            let sleeper = Task {
+                try await ProcessRunner.runAndCapture(
+                    executableURL: URL(fileURLWithPath: "/bin/sleep"),
+                    arguments: ["20"]
+                )
+            }
+            for _ in 0..<500 where ProcessRunner.activeProcessCount == 0 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(ProcessRunner.activeProcessCount == 1)
+            ProcessRunner.terminateAllActiveProcesses(gracePeriod: 0.2)
+            #expect(try await sleeper.value.exitCode != 0)
+            #expect(ProcessRunner.activeProcessCount == 0)
         }
-        try await Task.sleep(for: .milliseconds(120))
-        #expect(ProcessRunner.activeProcessCount >= 1)
-        ProcessRunner.terminateAllActiveProcesses(gracePeriod: 0.2)
-        let sleeperRes = try await sleeperTask.value
-        #expect(sleeperRes.exitCode != 0)
-        #expect(ProcessRunner.activeProcessCount == 0)
     }
 
     @Test("Wrap real MKVToolNix video and AAC in a single pass", arguments: [false, true])
@@ -655,6 +661,35 @@ struct MKVExtractRunnerTests {
             _ = try await runner.extractDetailed(plan: plan, resolved: resolved, mkvextractURL: mock) { _ in }
         }
         #expect(try Data(contentsOf: outside) == prior)
+    }
+
+    @Test("Quitting mid-extraction can remove the staging folder from the output directory")
+    func quitRemovesStagingFolder() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("reinviska-quit-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let tool = dir.appendingPathComponent("mock-mkvextract")
+        try "#!/bin/sh\nexec sleep 20\n".write(to: tool, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let out = dir.appendingPathComponent("out", isDirectory: true)
+        let runner = MKVExtractRunner()
+        let plan = ExtractionPlan(
+            sourceURL: dir.appendingPathComponent("Movie.mkv"), outputDirectory: out,
+            selectedTracks: [MKVTrack(id: 0, type: .audio, typeIndex: 1, codec: "AAC", codecID: "A_AAC", isSelected: true)],
+            extractTimecodes: false, extractCues: false, extractChapters: false, extractTags: false,
+            extractCuesheet: false, selectedAttachments: [],
+            preferences: ExtractionPreferences(wrapRawStreamsInPlayableContainer: true)
+        )
+        let run = Task { try await runner.extract(plan: plan, mkvextractURL: tool) { _ in } }
+        func contents() -> [String] { (try? fm.contentsOfDirectory(atPath: out.path)) ?? [] }
+        for _ in 0..<200 where contents().isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(contents().contains { $0.hasPrefix(".reinviska-stage-") })
+
+        runner.removeActiveStagingDirectories()
+        #expect(contents().isEmpty)
+        run.cancel()
+        #expect(try await run.value == .cancelled)
     }
 
     // MARK: - v1.2.0 Wave 2B Runner & Batch Integration Tests
@@ -2076,5 +2111,82 @@ struct ParallelMKVExtractRunnerTests {
         #expect(resolvedSkip[1].hasWork == false)
         #expect(resolvedSkip[1].skippedFiles.count == 3)
         #expect(resolvedSkip[1].collisionCount == 3)
+    }
+
+    @Test("Custom templates keep VobSub paths on .sub so mkvextract cannot write outside the plan", arguments: [
+        ("{ext}_{base}", "sub_Episode_01"),
+        ("{base}.{ext}.{lang}", "Episode_01.sub.eng"),
+        ("{base}.{lang}.{ext}", "Episode_01.eng"),
+        ("{base}_{lang}", "Episode_01_eng")
+    ])
+    func vobsubTemplateSuffix(_ template: String, _ stem: String) {
+        let preferences = ExtractionPreferences(
+            existingFileBehavior: .autoRename, filenameStyle: .customTemplate, customFilenameTemplate: template
+        )
+        let resolved = MKVExtractRunner.resolvePlan(
+            Self.plan(tracks: [Self.vobsub(3)], preferences: preferences),
+            fileExists: { $0.lastPathComponent == "\(stem).sub" }
+        )
+        #expect(resolved.outputFiles.map(\.lastPathComponent) == ["\(stem) (1).sub"])
+        #expect(resolved.companionOutputFiles.map(\.lastPathComponent) == ["\(stem) (1).idx"])
+        #expect(resolved.collisionCount == 1)
+    }
+
+    @Test("Volumes without RENAME_EXCL still publish, and never replace an existing file")
+    func publishWithoutExclusiveRename() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("reinviska-move-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let staged = dir.appendingPathComponent("staged"), destination = dir.appendingPathComponent("Movie.m4a")
+        try Data("new".utf8).write(to: staged)
+        func move(_ code: Int32) throws {
+            try MKVExtractRunner.moveWithoutReplacing(staged, to: destination) { _, _ in
+                errno = code
+                return -1
+            }
+        }
+
+        // Only an unsupported flag may take the fallback.
+        #expect(throws: POSIXError(.EACCES)) { try move(EACCES) }
+        #expect(!fm.fileExists(atPath: destination.path))
+
+        try move(ENOTSUP)
+        #expect(try Data(contentsOf: destination) == Data("new".utf8))
+        #expect(!fm.fileExists(atPath: staged.path))
+
+        try Data("newer".utf8).write(to: staged)
+        #expect(throws: POSIXError(.EEXIST)) { try move(ENOTSUP) }
+        #expect(try Data(contentsOf: destination) == Data("new".utf8))
+        #expect(fm.fileExists(atPath: staged.path))
+
+        // A failed rename must not leave its empty placeholder behind.
+        try fm.removeItem(at: staged)
+        try fm.removeItem(at: destination)
+        #expect(throws: POSIXError(.ENOENT)) { try move(ENOTSUP) }
+        #expect(!fm.fileExists(atPath: destination.path))
+    }
+
+    @Test("Overwrite never targets a source file of the batch")
+    func overwriteSparesSourceFiles() {
+        let preferences = ExtractionPreferences(extractAttachmentsToFontsFolder: false, existingFileBehavior: .overwrite)
+        let plans = ["Episode_01.mkv", "Episode_02.mkv"].map { name in
+            Self.plan(
+                source: Self.outDir.appendingPathComponent(name).path,
+                tracks: [],
+                attachments: [
+                    MKVAttachment(id: 1, fileName: "episode_01.MKV"),
+                    MKVAttachment(id: 2, fileName: "Episode_02.mkv")
+                ],
+                preferences: preferences
+            )
+        }
+        // Every plain name is taken, so only an auto-renamed one is free.
+        let exists: (URL) -> Bool = { !$0.lastPathComponent.contains("(") }
+        let outputs = MKVExtractRunner.resolveBatchPlans(plans, fileExists: exists).flatMap(\.outputFiles)
+            + MKVExtractRunner.resolvePlan(plans[0], fileExists: exists).outputFiles.prefix(1)
+        let sources = Set(plans.map { $0.sourceURL.path.lowercased() })
+        #expect(outputs.count == 5)
+        #expect(outputs.allSatisfy { !sources.contains($0.path.lowercased()) })
     }
 }

@@ -190,4 +190,69 @@ struct CompletionNotificationServiceTests {
         #expect(entries[0].1 == true)
         #expect(entries[0].2 == false)
     }
+
+    @Test("A run started while a notification is pending keeps its state and stays cancellable")
+    @MainActor
+    func pendingNotificationDoesNotClobberNextRun() async throws {
+        struct GatedNotificationService: CompletionNotificationDelivering {
+            let began: AsyncStream<Void>.Continuation
+            let release: AsyncStream<Void>
+
+            func deliverCompletionNotification(
+                summary: ExtractionCompletionSummary, preferences: ExtractionPreferences, isAppActive: Bool
+            ) async {
+                began.yield()
+                for await _ in release { break }
+            }
+        }
+
+        let work = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reinviska-notif-gate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        func tools(_ name: String, _ body: String) throws -> ToolDiscoveryResult {
+            let url = work.appendingPathComponent(name)
+            try "#!/bin/sh\n\(body)\n".write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return ToolDiscoveryResult(
+                mkvmergeURL: work.appendingPathComponent("unused"), mkvextractURL: url,
+                source: .customDirectory, installedVersion: "99.0"
+            )
+        }
+
+        let began = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+        let scratch = try IsolatedTestDefaults()
+        defer { scratch.tearDown() }
+        let model = AppViewModel(
+            userDefaults: scratch.defaults,
+            completionNotificationService: GatedNotificationService(began: began.continuation, release: release.stream),
+            sleepForDuration: { _ in try await Task.sleep(for: .seconds(60)) },
+            isAppActive: { false }
+        )
+        model.outputDirectoryPath = work.appendingPathComponent("out", isDirectory: true).path
+        model.files = [MKVFile(
+            url: work.appendingPathComponent("Episode.mkv"),
+            tracks: [MKVTrack(id: 0, type: .subtitles, typeIndex: 1, codec: "SRT", codecID: "S_TEXT/UTF8", isSelected: true)]
+        )]
+
+        model.toolDiscovery = try tools("mock-ok", "exit 0")
+        model.beginExtraction()
+        // Runs up to its first suspension, so it waits on the first run even after a second one starts.
+        let firstRun = Task.immediate { await model.waitForActiveExtraction() }
+        for await _ in began.stream { break }
+
+        model.toolDiscovery = try tools("mock-slow", "exec sleep 20")
+        model.beginExtraction()
+        let secondRunID = try #require(model.activeExtractionRunID)
+        release.continuation.finish()
+        await firstRun.value
+
+        #expect(model.activeExtractionRunID == secondRunID)
+        #expect(model.isExtracting)
+        model.cancelExtraction()
+        await model.waitForActiveExtraction()
+        #expect(model.batchRunState == .cancelled)
+        #expect(model.activeExtractionRunID == nil)
+        model.dismissModernProgressTray()
+    }
 }

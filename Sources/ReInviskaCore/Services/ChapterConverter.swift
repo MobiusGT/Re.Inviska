@@ -230,18 +230,15 @@ public enum ChapterConverter: Sendable {
     /// Escapes `\`, `=`, `;`, `#`, and newlines per the FFmpeg ffmetadata specification.
     public static func escapeFFMetadataValue(_ raw: String) -> String {
         let normalized = ASSFontAnalyzer.normalizeLineEndings(raw)
-        var escaped = ""
-        escaped.reserveCapacity(normalized.count)
-        for ch in normalized {
-            switch ch {
-            case "\\", "=", ";", "#", "\n":
+        // Scalar level: a combining mark must not hide a special character from the escaper.
+        var escaped = String.UnicodeScalarView()
+        for scalar in normalized.unicodeScalars {
+            if "\\=;#\n".unicodeScalars.contains(scalar) {
                 escaped.append("\\")
-                escaped.append(ch)
-            default:
-                escaped.append(ch)
             }
+            escaped.append(scalar)
         }
-        return escaped
+        return String(escaped)
     }
 
     private static func renderYouTubeTimestamps(_ chapters: [MatroskaChapter]) -> String {

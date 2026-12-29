@@ -1,5 +1,5 @@
 import Foundation
-import ReInviskaCore
+@testable import ReInviskaCore
 import Testing
 
 @Suite("VolumeStorageService")
@@ -149,5 +149,17 @@ struct VolumeStorageServiceTests {
         let characteristics = SystemVolumeLocalityChecker().volumeCharacteristics(for: prospectiveChild)
         #expect(characteristics != nil)
         #expect(characteristics?.isLocal == true)
+    }
+
+    @Test("Zero important-usage capacity falls back to the standard capacity", arguments: [
+        (0, 65_000_000, 65_000_000),   // exFAT, FAT32 and HFS+
+        (nil, 42, 42),
+        (90, 40, 90),
+        (0, 0, 0),
+        (0, nil, 0),
+        (nil, nil, nil)
+    ] as [(Int64?, Int64?, Int64?)])
+    func usableCapacity(important: Int64?, standard: Int64?, expected: Int64?) {
+        #expect(SystemVolumeLocalityChecker.usableCapacity(important: important, standard: standard) == expected)
     }
 }

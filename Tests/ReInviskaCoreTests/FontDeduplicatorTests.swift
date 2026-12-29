@@ -149,15 +149,48 @@ struct FontDeduplicatorTests {
             #expect(!fm.fileExists(atPath: stage2.path))
             #expect(!fm.fileExists(atPath: renamedURL.path))
         case .overwrite:
+            // Overwrite must never replace another font extracted by the same batch.
             guard case .kept(_, let dest2) = second else {
-                Issue.record("Expected .overwrite to replace destination, got \(second)")
+                Issue.record("Expected .overwrite to keep both batch fonts, got \(second)")
                 return
             }
-            #expect(dest2 == primaryURL)
-            #expect(try Data(contentsOf: primaryURL) == bytesV2)
-            // Stale v1 hash must no longer point to the overwritten primaryURL
-            #expect(await deduplicator.keptURL(forSHA256: first.sha256, in: outDir) == nil)
+            #expect(dest2 == renamedURL)
+            #expect(try Data(contentsOf: primaryURL) == bytesV1)
+            #expect(try Data(contentsOf: renamedURL) == bytesV2)
+            #expect(await deduplicator.keptURL(forSHA256: first.sha256, in: outDir) == primaryURL)
         }
+    }
+
+    @Test("Overwrite replaces a font from an earlier run but keeps batch fonts whose names differ only by case")
+    func overwriteIsLimitedToEarlierRuns() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("reinviska-dedup-case-\(UUID().uuidString)", isDirectory: true)
+        let fontsDir = workDir.appendingPathComponent("out/Fonts", isDirectory: true)
+        try fm.createDirectory(at: fontsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+        try Data("EARLIER RUN".utf8).write(to: fontsDir.appendingPathComponent("Arial.ttf"))
+
+        let deduplicator = FontDeduplicator()
+        func commit(_ name: String, _ bytes: String) async throws -> FontDeduplicationDisposition {
+            let staged = workDir.appendingPathComponent(UUID().uuidString)
+            try Data(bytes.utf8).write(to: staged)
+            return try await deduplicator.commitStagedFont(
+                stagedURL: staged,
+                fileName: name,
+                batchOutputBase: workDir.appendingPathComponent("out", isDirectory: true),
+                collisionBehavior: .overwrite
+            )
+        }
+
+        let first = try await commit("Arial.ttf", "ONE")
+        let second = try await commit("arial.ttf", "TWO")
+        let repeated = try await commit("Arial.ttf", "ONE")
+
+        #expect(first.effectiveFontURL?.lastPathComponent == "Arial.ttf")
+        #expect(try Data(contentsOf: #require(first.effectiveFontURL)) == Data("ONE".utf8))
+        #expect(try Data(contentsOf: #require(second.effectiveFontURL)) == Data("TWO".utf8))
+        #expect(repeated.effectiveFontURL == first.effectiveFontURL)
+        #expect(try fm.contentsOfDirectory(atPath: fontsDir.path).count == 2)
     }
 
     @Test("Reuses a pre-existing identical file in Fonts/ without creating a (1) copy")

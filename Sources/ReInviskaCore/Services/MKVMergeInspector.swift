@@ -459,7 +459,7 @@ public struct MKVMergeInspector: Sendable {
             } else if let intVal = try? container.decode(Int.self) {
                 self.value = intVal
             } else if let doubleVal = try? container.decode(Double.self), doubleVal.isFinite,
-                      doubleVal >= Double(Int.min), doubleVal <= Double(Int.max) {
+                      doubleVal >= Double(Int.min), doubleVal < Double(Int.max) {
                 self.value = Int(doubleVal.rounded())
             } else if let strVal = try? container.decode(String.self) {
                 self.value = Int(strVal.trimmingCharacters(in: .whitespacesAndNewlines))

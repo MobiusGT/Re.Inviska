@@ -399,7 +399,7 @@ public enum SubtitleConverter: Sendable {
             millis = 0
         }
 
-        return ((hours * 3_600) + (minutes * 60) + seconds) * 1_000 + millis
+        return totalMilliseconds(hours: hours, minutes: minutes, seconds: seconds, millis: millis)
     }
 
     /// Parses ASS / SSA `H:MM:SS.cs` timestamps, converting centiseconds to milliseconds.
@@ -432,6 +432,12 @@ public enum SubtitleConverter: Sendable {
             millis = 0
         }
 
+        return totalMilliseconds(hours: hours, minutes: minutes, seconds: seconds, millis: millis)
+    }
+
+    /// Rejects absurd components so the arithmetic cannot overflow on crafted timestamps.
+    private static func totalMilliseconds(hours: Int, minutes: Int, seconds: Int, millis: Int) -> Int? {
+        guard max(hours, minutes, seconds) <= 1_000_000 else { return nil }
         return ((hours * 3_600) + (minutes * 60) + seconds) * 1_000 + millis
     }
 

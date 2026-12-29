@@ -126,6 +126,7 @@ public actor FontDeduplicator {
     ///   - If a regular file already exists at the target path with the identical SHA-256, deletes `stagedURL`
     ///     and returns `.deduplicated` without creating a ` (1)` copy.
     ///   - Otherwise applies `collisionBehavior` (`.skip`, `.autoRename`, `.overwrite`) and moves cleanly.
+    ///     `.overwrite` auto-renames instead when the existing file belongs to this batch.
     public func commitStagedFont(
         stagedURL: URL,
         attachment: MKVAttachment,
@@ -191,7 +192,16 @@ public actor FontDeduplicator {
                 return .deduplicated(sha256: sha256, existingURL: targetURL)
             }
 
-            switch collisionBehavior {
+            // Overwrite applies to fonts already on disk, never to another font from this batch.
+            let writtenInThisBatch = keptByHash.contains { entry in
+                entry.key.outputBasePath == rootOutDir.path
+                    && entry.value.path.lowercased() == targetURL.path.lowercased()
+            }
+            let effectiveBehavior = collisionBehavior == .overwrite && writtenInThisBatch
+                ? ExistingFileBehavior.autoRename
+                : collisionBehavior
+
+            switch effectiveBehavior {
             case .skip:
                 try? fm.removeItem(at: stagedURL)
                 skippedCount += 1
@@ -199,11 +209,6 @@ public actor FontDeduplicator {
 
             case .overwrite:
                 try Self.moveStagedFile(from: stagedURL, to: targetURL, replacing: true)
-                // Invalidate any prior hash entry whose destination was overwritten with new bytes.
-                for (existingKey, existingURL) in keptByHash
-                where existingKey.outputBasePath == rootOutDir.path && existingURL.path == targetURL.path {
-                    keptByHash.removeValue(forKey: existingKey)
-                }
                 keptByHash[key] = targetURL
                 keptCount += 1
                 return .kept(sha256: sha256, destinationURL: targetURL)

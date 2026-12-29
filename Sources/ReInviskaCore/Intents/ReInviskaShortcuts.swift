@@ -25,6 +25,7 @@ public enum ExtractWithPresetIntentError: Error, LocalizedError, Equatable, Send
     case toolsNotInstalled
     case noSupportedFiles
     case noMatchingTracks(presetDescription: String)
+    case invalidOutputFolder
 
     public var errorDescription: String? {
         switch self {
@@ -36,6 +37,8 @@ public enum ExtractWithPresetIntentError: Error, LocalizedError, Equatable, Send
             "No supported Matroska or WebM files were provided."
         case .noMatchingTracks(let presetDescription):
             "No tracks or metadata matched \(presetDescription) in the provided files."
+        case .invalidOutputFolder:
+            "The output folder is not a folder on this Mac. Choose another one."
         }
     }
 }
@@ -66,7 +69,7 @@ public struct ExtractWithPresetSummary: Equatable, Sendable {
     }
 
     public var dialogSummary: String {
-        let fileWord = extractedFiles == 1 ? "file" : "files"
+        let fileWord = totalFiles == 1 ? "file" : "files"
         var summary = "Extracted \(extractedFiles) of \(totalFiles) \(fileWord) using \(presetDescription)."
         if warningFiles > 0 {
             summary += " \(warningFiles) finished with warnings."
@@ -122,13 +125,7 @@ public struct ExtractWithPresetIntent: AppIntent {
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let inputURLs = files.compactMap(\.fileURL)
-        let outputDirURL: URL? = outputDirectory?.fileURL.map { url in
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
-                return url.deletingLastPathComponent()
-            }
-            return url
-        }
+        let outputDirURL = try outputDirectory.map(Self.resolveOutputDirectory)
 
         let defaults = UserDefaults.standard
         let preferences = ExtractionPreferences.load(from: defaults)
@@ -147,6 +144,19 @@ public struct ExtractWithPresetIntent: AppIntent {
     }
 
     // MARK: - Testable Preset Resolution & Execution Pipeline
+
+    /// Folder for a chosen output item (a file selects its parent). Throws instead of falling back to
+    /// another location when the item has no path on disk.
+    public static func resolveOutputDirectory(_ item: IntentFile) throws -> URL {
+        guard let url = item.fileURL, url.isFileURL else {
+            throw ExtractWithPresetIntentError.invalidOutputFolder
+        }
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+            return url.deletingLastPathComponent()
+        }
+        return url
+    }
 
     /// Resolves `presetName` (case-insensitively) against `preferences.savedSelectionPresets`.
     /// When `presetName` is nil or blank, falls back to the configured `autoApplySelectionPresetID`

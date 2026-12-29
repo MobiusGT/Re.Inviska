@@ -56,7 +56,7 @@
 | Test | `Tests/ReInviskaCoreTests/MKVToolNixInstallerServiceTests.swift` | Installer checksum, signature, and DMG mount verification |
 | Test | `Tests/ReInviskaCoreTests/ToolDiscoveryServiceTests.swift` | 5-tier tool discovery priority, optional header editor & MKVToolNix minimum-version parser/check |
 | Packaging | `Info.plist.in` | Complete app `Info.plist` (bundle ID, `ReInviska` executable, `Re:Inviska` names, arm64, macOS 26, Matroska/WebM document types) + default version |
-| Script | `scripts/package-dmg.sh` | Version (`Info.plist.in` or validated `VERSION`) → arm64 release build → stage SwiftPM bundles and English strings → ad-hoc sign → `dmgbuild` → `hdiutil verify` and read-only resource check → `dist/` + `.sha256` |
+| Script | `scripts/package-dmg.sh` | Version (`Info.plist.in` or validated `VERSION`) → arm64 release build → stage SwiftPM bundles and English strings → App Intents metadata for Shortcuts (needs Xcode) → ad-hoc sign → `dmgbuild` → `hdiutil verify` and read-only resource check → `dist/` + `.sha256` |
 | Script | `scripts/dmgbuild-settings.py` | `dmgbuild` settings (`-D app/background/badge_icon`): UDZO HFS+, 600×400 window, icon positions, badged volume icon |
 | Script | `scripts/generate-dmg-background.swift` | DMG background renderer (1x + 2x PNG): arrow, instructions, label plates, Gatekeeper hint |
 | Script | `scripts/generate-icon.swift` | App icon renderer (teal `#5E9A8E` on dark) |

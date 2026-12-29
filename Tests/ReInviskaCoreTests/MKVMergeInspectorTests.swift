@@ -377,4 +377,29 @@ struct MKVMergeInspectorTests {
         #expect(track.isTextDescriptions == (flagKey == "flag_text_descriptions"))
         #expect(track.isEnabled == true)
     }
+
+    @Test("Out-of-range track numbers decode as missing instead of trapping", arguments: [
+        "9223372036854775808", "-9223372036854777856", "1e300"
+    ])
+    func outOfRangeTrackNumbers(_ number: String) throws {
+        let json = """
+        {
+          "container": { "recognized": true, "supported": true, "type": "Matroska" },
+          "tracks": [{
+            "id": 0, "type": "audio", "codec": "AAC",
+            "properties": {
+              "codec_id": "A_AAC", "audio_channels": \(number),
+              "audio_sampling_frequency": \(number), "default_duration": \(number)
+            }
+          }]
+        }
+        """
+        let file = try MKVMergeInspector.decodeJSON(
+            Data(json.utf8), fileURL: URL(fileURLWithPath: "/tmp/range.mkv"), includeRawJSON: false
+        )
+        let track = try #require(file.tracks.first)
+        #expect(track.audioChannels == nil)
+        #expect(track.audioSamplingFrequency == nil)
+        #expect(track.defaultDuration == nil)
+    }
 }

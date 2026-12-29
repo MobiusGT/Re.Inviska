@@ -152,7 +152,22 @@ public struct MKVExtractRunner: Sendable {
     public static let maxDiagnosticsPerSeverity: Int = 100
     public static let maxDiagnosticLineLength: Int = 2_048
 
+    /// Private staging folders in use, shared by copies of this runner so quitting can delete them.
+    private let activeStagingDirectories = OSAllocatedUnfairLock(initialState: Set<URL>())
+
     public init() {}
+
+    /// Deletes staging folders that running extractions cannot clean up because the app is quitting.
+    /// Call after their child processes have been terminated.
+    public func removeActiveStagingDirectories() {
+        let directories = activeStagingDirectories.withLock { active in
+            defer { active.removeAll() }
+            return active
+        }
+        for directory in directories {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
 
     /// Resolves output paths applying `plan.preferences.existingFileBehavior` (`Overwrite`, `Skip`, or `Auto-rename`)
     /// and assembles a single multi-mode `mkvextract <sourcePath> --gui-mode ...` argument array.
@@ -182,7 +197,7 @@ public struct MKVExtractRunner: Sendable {
         _ plans: [ExtractionPlan],
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
     ) -> [ResolvedExtractionCommand] {
-        var reservedPaths: Set<String> = []
+        var reservedPaths = Set(plans.map { collisionKey($0.sourceURL.standardizedFileURL.path) })
         var nextAutoRenameCounter: [String: Int] = [:]
         return plans.map { plan in
             resolvePlan(
@@ -240,6 +255,9 @@ public struct MKVExtractRunner: Sendable {
                 requiresFontsSubfolder: false
             )
         }
+
+        // An attachment can carry the source's own name. Overwrite must not write into the file being read.
+        reservedPaths.insert(collisionKey(sourcePath))
 
         let baseName = normalizedSourceURL.deletingPathExtension().lastPathComponent
         let behavior = plan.preferences.existingFileBehavior
@@ -911,6 +929,7 @@ public struct MKVExtractRunner: Sendable {
                 attributes: [.posixPermissions: 0o700]
             )
             stagingDirectory = stageDir
+            activeStagingDirectories.withLock { _ = $0.insert(stageDir) }
 
             for sub in resolved.subtitleConversions {
                 let stagedURL = stageDir.appendingPathComponent("track_\(sub.trackID).\(sub.sourceExtension)")
@@ -941,6 +960,7 @@ public struct MKVExtractRunner: Sendable {
         defer {
             if let stagingDirectory {
                 try? FileManager.default.removeItem(at: stagingDirectory)
+                activeStagingDirectories.withLock { _ = $0.remove(stagingDirectory) }
             }
         }
 
@@ -1151,11 +1171,36 @@ public struct MKVExtractRunner: Sendable {
         try verifySafeOutputFile(at: staged)
         try verifySafeOutputFile(at: destination)
         try Task.checkCancellation()
-        // Do not clobber a file that appeared after Skip / Auto-rename reserved the name.
-        let flags = behavior == .overwrite ? 0 : UInt32(RENAME_EXCL)
-        guard renamex_np(staged.path, destination.path, flags) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        if behavior == .overwrite {
+            guard rename(staged.path, destination.path) == 0 else { throw currentPOSIXError() }
+        } else {
+            try moveWithoutReplacing(staged, to: destination)
         }
+    }
+
+    /// Moves `source` without clobbering a file that appeared after Skip / Auto-rename reserved the name.
+    /// exFAT, FAT and some network volumes reject `RENAME_EXCL`. There an exclusively created placeholder
+    /// claims the name, so the plain rename can only replace that placeholder.
+    internal static func moveWithoutReplacing(
+        _ source: URL,
+        to destination: URL,
+        exclusiveRename: (String, String) -> Int32 = { renamex_np($0, $1, UInt32(RENAME_EXCL)) }
+    ) throws {
+        if exclusiveRename(source.path, destination.path) == 0 { return }
+        guard errno == ENOTSUP else { throw currentPOSIXError() }
+
+        let placeholder = open(destination.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard placeholder >= 0 else { throw currentPOSIXError() }
+        close(placeholder)
+        guard rename(source.path, destination.path) == 0 else {
+            let error = currentPOSIXError()
+            unlink(destination.path)
+            throw error
+        }
+    }
+
+    private static func currentPOSIXError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
     private static func verifySafeOutputFile(at url: URL) throws {

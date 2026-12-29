@@ -49,6 +49,8 @@ Guidance for coding agents working on **Re:Inviska**, a native macOS front end f
 - **App manifest & version:** repo-root `Info.plist.in` is the complete `Info.plist` and the default release version
   (`CFBundleShortVersionString` = `CFBundleVersion`). `package-dmg.sh` copies it verbatim; an explicit `VERSION`
   override (`^[0-9]+(\.[0-9]+){1,3}$`) is stamped into the staged copy with `PlistBuddy`, never into the template.
+- **App Intents:** SwiftPM emits no `Metadata.appintents`, so `package-dmg.sh` extracts it from `ReInviskaShortcuts.swift`
+  (Xcode required). Keep every `AppIntent` in that file, or Shortcuts cannot find it.
 - **Release workflow:** `.github/workflows/release.yml` is the only workflow: `workflow_dispatch` only (optional
   `version`, blank → `Info.plist.in`), input reaches the shell via `env:` only, refuses an existing tag/release, runs
   `swift test` + `package-dmg.sh` + the four checks, then `gh release create --target "$GITHUB_SHA"`. No push/PR CI.
@@ -107,7 +109,8 @@ VERSION=1.2.0 ./scripts/package-dmg.sh        # Same, stamping an explicit versi
   artifacts or run screenshot scripts only when the milestone is about packaging, release, or screenshots.
 - **Tests:** Swift Testing only (`@Test(arguments:)`, `#expect`, `try #require`). New suites must be parallel-safe:
   isolated temp directories and `UserDefaults(suiteName:)`, no `.serialized`, no spawned processes in pure suites.
-  `MKVExtractRunnerTests` stays `.serialized` because it calls `ProcessRunner.terminateAllActiveProcesses`.
+  `MKVExtractRunnerTests` stays `.serialized`. Call `ProcessRunner.terminateAllActiveProcesses` only inside an exit test
+  (`#expect(processExitsWith:)`): it kills the tools of every suite in the process.
 - **Code map & navigation:** Read [`docs/FILE-MAP.md`](docs/FILE-MAP.md) first when locating unfamiliar files/symbols
   (skip only when exact target paths or a stack trace are given). Keep the root map at ~60–100 lines (or a ~50–70 line
   root index linking to per-subsystem `FILE-MAP.md` files), splitting out sub-maps rather than dropping entries as files

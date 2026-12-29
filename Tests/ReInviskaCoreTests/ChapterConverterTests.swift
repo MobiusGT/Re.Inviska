@@ -224,4 +224,9 @@ struct ChapterConverterTests {
             ) == expected
         )
     }
+
+    @Test("FFMETADATA escaping sees special characters fused with a combining mark", arguments: ["=", ";", "#", "\\"])
+    func escapesFusedSpecialCharacters(_ special: String) {
+        #expect(ChapterConverter.escapeFFMetadataValue("A\(special)\u{0301}B") == "A\\\(special)\u{0301}B")
+    }
 }

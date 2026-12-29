@@ -121,7 +121,7 @@ jobs:
           [[ "$(plutil -extract CFBundleVersion raw -o - dist/Re.Inviska.app/Contents/Info.plist)" == "$RELEASE_VERSION" ]]
 
       - name: Attest verified disk image
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/Re.Inviska-arm64.dmg
 

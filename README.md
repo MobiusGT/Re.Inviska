@@ -50,7 +50,7 @@ swift run ReInviska
 ./scripts/package-dmg.sh
 ```
 
-The packaging script reads `Info.plist.in`, uses a cached `dmgbuild` environment when needed and writes the app, DMG and checksum to `dist/`. Screenshots use the offline `--demo-mode` fixture.
+The packaging script needs Xcode for the Shortcuts metadata. It reads `Info.plist.in`, uses a cached `dmgbuild` environment when needed and writes the app, DMG and checksum to `dist/`. Screenshots use the offline `--demo-mode` fixture.
 
 ## Credits and AI disclosure
 

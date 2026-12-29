@@ -1,3 +1,4 @@
+import AppIntents
 import Foundation
 import os
 @testable import ReInviskaCore
@@ -1689,6 +1690,48 @@ extension AppViewModelTests {
             #expect(abs(vm.overallBatchProgress - 1.0) < 0.0001)
             #expect(vm.estimatedTimeRemaining == nil)
         }
+
+        @Test("Absurd size tags hide the ETA until it is meaningful")
+        func absurdSizeTagsHideETA() throws {
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let clock = TestClock()
+            let vm = AppViewModel(userDefaults: scratch.defaults, now: { clock.now() })
+            let tiny = UUID(), huge = UUID()
+            vm.configureProgressSessionForTesting(weights: [tiny: 1, huge: .max - 1], startedAt: clock.now())
+
+            clock.advance(by: 10)
+            vm.updateWorkerProgress(fileID: tiny, fraction: 1)
+            #expect(vm.overallBatchProgress > 0)
+            #expect(vm.estimatedTimeRemaining == nil)
+
+            vm.updateWorkerProgress(fileID: huge, fraction: 0.5)
+            #expect(abs(try #require(vm.estimatedTimeRemaining) - 10) < 0.05)
+        }
+
+        @Test("Toggling playable containers refreshes pre-flight collisions")
+        func wrappingRefreshesPreFlight() throws {
+            let work = FileManager.default.temporaryDirectory
+                .appendingPathComponent("reinviska-preflight-wrap-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: work) }
+            try Data("existing".utf8).write(to: work.appendingPathComponent("Movie_track1.m4a"))
+
+            let scratch = try IsolatedTestDefaults()
+            defer { scratch.tearDown() }
+            let vm = AppViewModel(userDefaults: scratch.defaults)
+            vm.outputDirectoryPath = work.path
+            vm.files = [MKVFile(
+                url: work.appendingPathComponent("Movie.mkv"),
+                tracks: [MKVTrack(id: 1, type: .audio, typeIndex: 1, codec: "AAC", codecID: "A_AAC", isSelected: true)]
+            )]
+
+            #expect(vm.preFlightSummary.collisionCount == 0)
+            vm.preferences.wrapRawStreamsInPlayableContainer = true
+            #expect(vm.preFlightSummary.collisionCount == 1)
+            vm.preferences.wrapRawStreamsInPlayableContainer = false
+            #expect(vm.preFlightSummary.collisionCount == 0)
+        }
     }
 
     @Suite("v1.2.0 Wave 3A SSD concurrency, retry, log export, relaunch, drag export & AppIntents")
@@ -2215,6 +2258,15 @@ extension AppViewModelTests {
             #expect(summary.dialogSummary.contains("English Subs"))
             #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("Anime_01_track1.eng.srt").path))
             #expect(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("Anime_01_chapters.xml").path))
+
+            // A chosen output item without a location on disk is refused instead of ignored.
+            #expect(throws: ExtractWithPresetIntentError.invalidOutputFolder) {
+                _ = try ExtractWithPresetIntent.resolveOutputDirectory(
+                    IntentFile(data: Data("x".utf8), filename: "Folder")
+                )
+            }
+            #expect(try ExtractWithPresetIntent.resolveOutputDirectory(IntentFile(fileURL: mkvURL)).path == work.path)
+            #expect(try ExtractWithPresetIntent.resolveOutputDirectory(IntentFile(fileURL: outDir)).path == outDir.path)
 
             // Unknown preset throws ExtractWithPresetIntentError.presetNotFound.
             await #expect(throws: ExtractWithPresetIntentError.presetNotFound("Missing")) {

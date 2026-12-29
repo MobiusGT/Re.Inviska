@@ -45,13 +45,18 @@ public struct SystemVolumeLocalityChecker: VolumeLocalityChecking, Sendable {
         let values = try? probeURL.resourceValues(
             forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
         )
-        if let important = values?.volumeAvailableCapacityForImportantUsage {
+        return usableCapacity(
+            important: values?.volumeAvailableCapacityForImportantUsage,
+            standard: values?.volumeAvailableCapacity.map(Int64.init)
+        )
+    }
+
+    /// macOS reports `0` for important usage on volumes other than APFS, so `0` defers to the standard capacity.
+    internal static func usableCapacity(important: Int64?, standard: Int64?) -> Int64? {
+        if let important, important > 0 {
             return important
         }
-        if let standard = values?.volumeAvailableCapacity {
-            return Int64(standard)
-        }
-        return nil
+        return standard ?? important
     }
 
     /// Walks up parent components until an existing filesystem path is found so prospective

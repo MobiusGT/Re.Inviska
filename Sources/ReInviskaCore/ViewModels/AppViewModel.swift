@@ -206,6 +206,7 @@ public final class AppViewModel {
     @ObservationIgnored public private(set) var isDemoSnapshotMode: Bool = false
 
     private static let etaSmoothingAlpha: Double = 0.3
+    private static let maxDisplayedETA: TimeInterval = 100 * 3_600
 
     // MARK: - Init
 
@@ -305,6 +306,7 @@ public final class AppViewModel {
         }
         finderExportDirectories.removeAll()
         ProcessRunner.terminateAllActiveProcesses()
+        extractor.removeActiveStagingDirectories()
         MKVToolNixInstallerService.detachAllActiveMountsSync()
     }
 
@@ -1832,6 +1834,8 @@ public final class AppViewModel {
                 )
             }
 
+            // Delivery can wait on the permission prompt. A run started meanwhile owns this state now.
+            guard model.activeExtractionRunID == runID else { return }
             model.activeExtractionRunID = nil
             model.activeExtractionTask = nil
             model.recomputePreFlightSummary()
@@ -2047,6 +2051,11 @@ public final class AppViewModel {
             return
         }
         let rawRemaining = elapsed * ((1.0 - progress) / progress)
+        // Wrong size tags can make early progress vanishingly small, which overflows `Duration` in the view.
+        guard rawRemaining < Self.maxDisplayedETA else {
+            estimatedTimeRemaining = nil
+            return
+        }
         let updated: TimeInterval
         if let previous = smoothedETA {
             updated = Self.etaSmoothingAlpha * rawRemaining + (1.0 - Self.etaSmoothingAlpha) * previous
@@ -2104,14 +2113,6 @@ public final class AppViewModel {
         }
         let text = formattedExtractionLogText()
         try Data(text.utf8).write(to: url, options: [.atomic])
-    }
-
-    /// Installs extracted font files into the configured user Fonts directory via `FontInstallerService`.
-    public func installExtractedFonts(from urls: [URL]) async throws -> FontInstallSummary {
-        try await fontInstallerService.installFonts(
-            from: urls,
-            collisionBehavior: preferences.existingFileBehavior
-        )
     }
 
     /// Extracts a single track, attachment, chapters, or tags item into a private temporary directory
@@ -2354,6 +2355,7 @@ public final class AppViewModel {
             || lhs.chapterFormat != rhs.chapterFormat
             || lhs.chapterExportFormat != rhs.chapterExportFormat
             || lhs.subtitleConversionFormat != rhs.subtitleConversionFormat
+            || lhs.wrapRawStreamsInPlayableContainer != rhs.wrapRawStreamsInPlayableContainer
     }
 
     static func buildVisibleRows(

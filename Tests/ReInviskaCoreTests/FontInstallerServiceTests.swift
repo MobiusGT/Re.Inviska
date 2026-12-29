@@ -212,4 +212,28 @@ struct FontInstallerServiceTests {
         #expect(failed.failedCount == 1)
         #expect(failed.installedCount == 0)
     }
+
+    @Test("Registration failures reported under two spellings of one path do not trap")
+    func duplicateRegistrationFailures() async throws {
+        let root = try Self.makeTempDir("duplicates")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let font = root.appendingPathComponent("Broken.ttf")
+        try Data("BROKEN".utf8).write(to: font)
+        let service = FontInstallerService(
+            targetFontsDirectory: root.appendingPathComponent("fonts", isDirectory: true),
+            registerFonts: { urls in
+                var failures: [URL: String] = [:]
+                for url in urls {
+                    let folder = url.deletingLastPathComponent().path
+                    failures[url] = "rejected"
+                    failures[URL(fileURLWithPath: "\(folder)/./\(url.lastPathComponent)")] = "rejected"
+                }
+                #expect(failures.count == urls.count * 2)
+                return failures
+            }
+        )
+
+        let summary = try await service.installFonts(from: [font])
+        #expect(summary.failedCount == 1)
+    }
 }

@@ -54,20 +54,21 @@ private struct ModernDismissOptions: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
+            // Swift 6.3.3 crashes in IRGen when these Binding setters use direct method references.
             Toggle(localized("Manual dismiss only"), isOn: Binding(
                 get: { model.preferences.modernProgressManualDismissOnly },
-                set: model.setModernProgressManualDismissOnly
+                set: { model.setModernProgressManualDismissOnly($0) }
             ))
 
             VStack(alignment: .leading, spacing: 10) {
                 delayRow
                 Toggle(localized("Dismiss when clicking outside progress area"), isOn: Binding(
                     get: { model.preferences.modernProgressDismissOnClickOutside },
-                    set: model.setModernProgressDismissOnClickOutside
+                    set: { model.setModernProgressDismissOnClickOutside($0) }
                 ))
                 Toggle(localized("Dismiss when adding new files"), isOn: Binding(
                     get: { model.preferences.modernProgressDismissOnAddFiles },
-                    set: model.setModernProgressDismissOnAddFiles
+                    set: { model.setModernProgressDismissOnAddFiles($0) }
                 ))
             }
             .disabled(model.preferences.modernProgressManualDismissOnly)
@@ -105,7 +106,7 @@ private struct ModernDismissOptions: View {
                 .foregroundStyle(.secondary)
             Toggle(localized("Dismiss after delay"), isOn: Binding(
                 get: { model.preferences.modernProgressDismissAfterDelay },
-                set: model.setModernProgressDismissAfterDelay
+                set: { model.setModernProgressDismissAfterDelay($0) }
             ))
             .labelsHidden()
         }

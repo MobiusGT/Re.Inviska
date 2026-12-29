@@ -38,7 +38,7 @@ private struct SelectionPresetsSection: View {
             } else {
                 Picker(localized("Auto-Apply to New Files"), selection: Binding(
                     get: { model.activeAutoApplySelectionPreset?.id },
-                    set: model.setAutoApplySelectionPreset
+                    set: { model.setAutoApplySelectionPreset(id: $0) }
                 )) {
                     Text(localized("None")).tag(nil as UUID?)
                     ForEach(presets) { preset in
